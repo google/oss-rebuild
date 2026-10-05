@@ -229,6 +229,24 @@ spec:
 `,
 }
 
+var proxyCertEnvVars = []string{
+	"PIP_CERT",
+	"CURL_CA_BUNDLE",
+	"NODE_EXTRA_CA_CERTS",
+	"CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+	"NIX_SSL_CERT_FILE",
+	"SSL_CERT_FILE",
+}
+
+func proxyCertPaths(os build.OS) (certDir, certBundle string) {
+	switch os {
+	case build.CentOS:
+		return "/etc/pki/ca-trust/source/anchors", "/etc/pki/tls/cert.pem"
+	default:
+		return "/usr/local/share/ca-certificates", "/etc/ssl/certs/ca-certificates.crt"
+	}
+}
+
 type gcbContainerArgs struct {
 	rebuild.Instructions
 	BaseImage      string
@@ -237,6 +255,9 @@ type gcbContainerArgs struct {
 	UseTimewarp    bool
 	TimewarpURL    string
 	TimewarpAuth   bool
+	CertEnvVars    []string
+	CertDir        string
+	CertBundle     string
 }
 
 // gcbDockerfileTpl generates Dockerfiles for use in GCB
@@ -252,8 +273,12 @@ var gcbDockerfileTpl = template.Must(
 		textwrap.Dedent(`
 			#syntax=docker/dockerfile:1.10
 			FROM {{.BaseImage}}
-			RUN {{if .TimewarpAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
+			RUN {{if .CertDir}}--mount=type=bind,from=certs,dst=/var/cache/proxy {{end}}{{range .CertEnvVars}}--mount=type=secret,id=PROXYCERT,env={{.}} {{end}}{{if .TimewarpAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
 			 set -eux
+			{{- if .CertDir}}
+			 mkdir -p {{.CertDir}} && cp /var/cache/proxy/proxy.crt {{.CertDir}}/proxy.crt
+			 [ ! -f {{.CertBundle}} ] || cat /var/cache/proxy/proxy.crt >> {{.CertBundle}}
+			{{- end}}
 			{{- if .UseTimewarp}}
 			 {{- if eq .OS "alpine"}}
 			 {{.PackageManager.InstallCommand (list "curl")}}
@@ -272,7 +297,7 @@ var gcbDockerfileTpl = template.Must(
 			 {{.PackageManager.InstallCommand .Instructions.Requires.SystemDeps}}
 			{{- end}}
 			EOF
-			RUN sed 's/^ //' <<'EOF' | sh
+			RUN {{range .CertEnvVars}}--mount=type=secret,id=PROXYCERT,env={{.}} {{end}}sed 's/^ //' <<'EOF' | sh
 			 set -eux
 			 mkdir /src && cd /src
 			 {{- if .Instructions.Source}}
@@ -280,7 +305,7 @@ var gcbDockerfileTpl = template.Must(
 			 {{- end}}
 			EOF
 			{{- if .Instructions.Deps}}
-			RUN sed 's/^ //' <<'EOF' | sh
+			RUN {{range .CertEnvVars}}--mount=type=secret,id=PROXYCERT,env={{.}} {{end}}sed 's/^ //' <<'EOF' | sh
 			 set -eux
 			{{- if .UseTimewarp}}
 			 ./timewarp -port 8080 &
@@ -402,11 +427,10 @@ var gcbStandardBuildTpl = template.Must(
 //     (host-defined "docker" group unknown within the container). Associating
 //     the proxy with a shadowed "docker" group does not seem to work. Changing
 //     ownership of the socket resolves this, albeit suboptimally.
-//   - Docker build: To ensure the proxy cert is trusted during the build, each
-//     execution (i.e. RUN instruction) must be patched to mount the proxy
-//     certificate and add truststore env vars. This is currently done
-//     lexically on the input Dockerfile but could be modified to operate on
-//     the lower-level build representation.
+//   - Docker build: To ensure the proxy cert is trusted during the build, the
+//     Dockerfile installs the proxy certificate into the OS truststore during
+//     setup and sets truststore env vars on network RUN instructions via
+//     BuildKit secrets.
 //
 // TODO: Support IPv6.
 var gcbProxyBuildTpl = template.Must(
@@ -487,16 +511,17 @@ var gcbProxyBuildTpl = template.Must(
 			docker exec tetragon tetra tracingpolicy add /workspace/tetragon/policy_{{$i}}.yaml
 			{{- end}}
 			{{- end}}
-			cat <<'EOS' | sed "s|^RUN|RUN --mount=type=bind,from=certs,dst=/etc/ssl/certs{{range .CertEnvVars}} --mount=type=secret,id=PROXYCERT,env={{.}}{{end}}|" > /Dockerfile
+			cat <<'EOS' > /Dockerfile
 			{{.Dockerfile}}
 			EOS
 			docker cp /Dockerfile build:/Dockerfile
 			docker exec build /bin/sh -euxc '
-				curl http://proxy:{{.CtrlPort}}/cert | tee /etc/ssl/certs/proxy.crt >> /etc/ssl/certs/ca-certificates.crt
-				export DOCKER_HOST=tcp://proxy:{{.DockerPort}} PROXYCERT=/etc/ssl/certs/proxy.crt{{if .TimewarpAuth}} HEADER{{end}}
+				mkdir -p /var/cache/proxy
+				curl http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
+				export DOCKER_HOST=tcp://proxy:{{.DockerPort}} PROXYCERT={{.CertPath}}{{if .TimewarpAuth}} HEADER{{end}}
 				printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
 				docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
-				cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/etc/ssl/certs --secret id=PROXYCERT {{if .TimewarpAuth}}--secret id=auth_header,env=HEADER {{end}}--load --tag=img -
+				cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT {{if .TimewarpAuth}}--secret id=auth_header,env=HEADER {{end}}--load --tag=img -
 				docker run {{if .Privileged}}--privileged -e DOCKER_HOST {{end}}--name=container img{{if .RunExitCode}} || { exit {{.RunExitCode}}; } 2>/dev/null{{end}}
 			'
 			{{- if .UseSyscallMonitor}}
@@ -565,8 +590,9 @@ func (p *Planner) GeneratePlan(ctx context.Context, input rebuild.Input, opts bu
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to generate Dockerfile")
 	}
+	os := build.DetectOS(opts.Resources.BaseImageConfig.SelectFor(input, instructions.Requires))
 	// Generate Cloud Build steps
-	steps, err := p.generateSteps(input.Target, dockerfile, instructions.Requires, opts)
+	steps, err := p.generateSteps(input.Target, dockerfile, instructions.Requires, os, opts)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to generate Cloud Build steps")
 	}
@@ -603,6 +629,10 @@ func (p *Planner) generateDockerfile(instructions rebuild.Instructions, input re
 		TimewarpURL:    timewarpURL,
 		TimewarpAuth:   timewarpAuth,
 	}
+	if opts.UseNetworkProxy {
+		args.CertEnvVars = proxyCertEnvVars
+		args.CertDir, args.CertBundle = proxyCertPaths(os)
+	}
 	var buf bytes.Buffer
 	if err := gcbDockerfileTpl.Execute(&buf, args); err != nil {
 		return "", errors.Wrap(err, "failed to execute Dockerfile template")
@@ -636,10 +666,10 @@ func runExitSentinel(opts build.PlanOptions) int {
 }
 
 // generateSteps creates the Cloud Build steps using remote rebuild patterns
-func (p *Planner) generateSteps(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, opts build.PlanOptions) ([]*cloudbuild.BuildStep, error) {
+func (p *Planner) generateSteps(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, os build.OS, opts build.PlanOptions) ([]*cloudbuild.BuildStep, error) {
 	var steps []*cloudbuild.BuildStep
 	// Main build step - either standard or proxy-enabled
-	buildScript, err := p.generateRemoteBuildScript(target, dockerfile, reqs, opts)
+	buildScript, err := p.generateRemoteBuildScript(target, dockerfile, reqs, os, opts)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to generate remote build script")
 	}
@@ -709,9 +739,9 @@ func (p *Planner) generateSteps(target rebuild.Target, dockerfile string, reqs r
 }
 
 // generateRemoteBuildScript creates the build script for remote rebuild mode
-func (p *Planner) generateRemoteBuildScript(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, opts build.PlanOptions) (string, error) {
+func (p *Planner) generateRemoteBuildScript(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, os build.OS, opts build.PlanOptions) (string, error) {
 	if opts.UseNetworkProxy {
-		return p.generateProxyBuildScript(target, dockerfile, reqs, opts)
+		return p.generateProxyBuildScript(target, dockerfile, reqs, os, opts)
 	}
 	return p.generateStandardBuildScript(target, dockerfile, reqs, opts)
 }
@@ -754,7 +784,7 @@ func (p *Planner) generateStandardBuildScript(target rebuild.Target, dockerfile 
 }
 
 // generateProxyBuildScript creates a proxy-enabled build script
-func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, opts build.PlanOptions) (string, error) {
+func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile string, reqs rebuild.RequiredEnv, os build.OS, opts build.PlanOptions) (string, error) {
 	_, serviceAccountEmail := path.Split(p.serviceAccount)
 	proxyURL, proxyAuth, err := p.getToolURL(build.ProxyTool, opts)
 	if err != nil {
@@ -776,6 +806,7 @@ func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile str
 			log.Println("Warning: instructions requested privileged execution but this planner does not allow privileged builds.")
 		}
 	}
+	certDir, _ := proxyCertPaths(os)
 	var buf bytes.Buffer
 	if err := gcbProxyBuildTpl.Execute(&buf, map[string]any{
 		"TargetStr":            fmt.Sprintf("%+v", target),
@@ -793,7 +824,8 @@ func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile str
 		"TLSPort":              "3129",
 		"CtrlPort":             "3127",
 		"DockerPort":           "3130",
-		"CertEnvVars":          []string{"PIP_CERT", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE"},
+		"CertEnvVars":          proxyCertEnvVars,
+		"CertPath":             path.Join(certDir, "proxy.crt"),
 		"TetragonSysgraphURL":  tetragonSysgraphURL,
 		"TetragonSysgraphAuth": tetragonSysgraphAuth,
 		"RunExitCode":          runExitSentinel(opts),
