@@ -101,6 +101,8 @@ type TransparentProxyService struct {
 
 	mx            *sync.Mutex
 	networkLog    *netlog.NetworkActivityLog
+	skipLogging   bool
+	upstreamDNS   string
 	shutdownFuncs []func(context.Context) error
 }
 
@@ -108,6 +110,7 @@ type TransparentProxyService struct {
 type TransparentProxyServiceOpts struct {
 	Policy      *policy.Policy
 	SkipLogging bool
+	UpstreamDNS string
 }
 
 // NewTransparentProxyService creates a new TransparentProxyService.
@@ -124,26 +127,30 @@ func NewTransparentProxyService(p *goproxy.ProxyHttpServer, ca *tls.Certificate,
 		networkLog = netlog.CaptureActivityLog(p, m)
 	}
 	return TransparentProxyService{
-		Proxy:      p,
-		Ca:         ca,
-		Mode:       mode,
-		Policy:     opts.Policy,
-		mx:         m,
-		networkLog: networkLog,
+		Proxy:       p,
+		Ca:          ca,
+		Mode:        mode,
+		Policy:      opts.Policy,
+		mx:          m,
+		networkLog:  networkLog,
+		skipLogging: opts.SkipLogging,
+		upstreamDNS: opts.UpstreamDNS,
 	}
 }
 
 // Shutdown attempts to gracefully shutdown all active servers.
 func (t *TransparentProxyService) Shutdown(ctx context.Context) error {
 	t.mx.Lock()
-	defer t.mx.Unlock()
-	for _, shutdown := range t.shutdownFuncs {
-		if err := shutdown(ctx); err != nil {
-			return err
+	funcs := t.shutdownFuncs
+	t.shutdownFuncs = nil
+	t.mx.Unlock()
+	var firstErr error
+	for _, shutdown := range funcs {
+		if err := shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	t.shutdownFuncs = nil
-	return nil
+	return firstErr
 }
 
 // ProxyHTTP serves an endpoint that transparently redirects HTTP connections to the proxy server.
