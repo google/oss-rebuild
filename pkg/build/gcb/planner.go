@@ -423,11 +423,10 @@ var gcbStandardBuildTpl = template.Must(
 //     the proxy container. Since user namespaces are not shared between
 //     containers, we create the user at the top level and recreate it with the
 //     same UID inside the proxy container.
-//   - Docker socket access: For the proxy to read and write to the docker
-//     socket, it needs to be part of the owning user (root) or group
-//     (host-defined "docker" group unknown within the container). Associating
-//     the proxy with a shadowed "docker" group does not seem to work. Changing
-//     ownership of the socket resolves this, albeit suboptimally.
+//   - Docker socket access: The proxy listens on a unix socket in a directory
+//     mounted only into the build container and privileged runtime containers
+//     so unprivileged build steps cannot reach the Docker API. Ownership of
+//     the host socket and proxy socket directory is granted to the proxy user.
 //   - Docker build: To ensure the proxy cert is trusted during the build, the
 //     Dockerfile installs the proxy certificate into the OS truststore during
 //     setup and sets truststore env vars on network RUN instructions via
@@ -451,16 +450,18 @@ var gcbProxyBuildTpl = template.Must(
 			docker network create proxynet
 			useradd --system {{.User}}
 			uid=$(id -u {{.User}})
-			docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
+			mkdir -p /workspace/proxy_sock
+			docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
 				useradd --system --non-unique --uid '$uid' {{.User}}
 				chown {{.User}} /workspace/proxy
+				chown {{.User}} /workspace/proxy_sock
 				chown {{.User}} /var/run/docker.sock
 				su - {{.User}} -c "/workspace/proxy \
 					-verbose=true \
 					-http_addr=:{{.HTTPPort}} \
 					-tls_addr=:{{.TLSPort}} \
 					-ctrl_addr=:{{.CtrlPort}} \
-					-docker_addr=:{{.DockerPort}} \
+					-docker_addr=unix:///workspace/proxy_sock/docker.sock \
 					-docker_socket=/var/run/docker.sock \
 					-docker_truststore_env_vars={{join "," .CertEnvVars}} \
 					-docker_network=container:build \
@@ -474,7 +475,7 @@ var gcbProxyBuildTpl = template.Must(
 			{{- if .TimewarpAuth}}
 			(printf 'HEADER='; cat /tmp/auth_header) > /tmp/envfile
 			{{- end}}
-			docker run --detach --name=build --network=proxynet --dns="$dnsIP" --entrypoint=/bin/sh {{if .TimewarpAuth}}--env-file /tmp/envfile {{end}}gcr.io/cloud-builders/docker -c 'sleep infinity'
+			docker run --detach --name=build --network=proxynet --dns="$dnsIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh {{if .TimewarpAuth}}--env-file /tmp/envfile {{end}}gcr.io/cloud-builders/docker -c 'sleep infinity'
 			docker exec --privileged build /bin/sh -euxc '
 				iptables -t nat -A OUTPUT -p tcp --dport {{.HTTPPort}} -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport {{.TLSPort}} -j ACCEPT
@@ -520,11 +521,11 @@ var gcbProxyBuildTpl = template.Must(
 			docker exec build /bin/sh -euxc '
 				mkdir -p /var/cache/proxy
 				curl -f --retry 5 --retry-connrefused http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
-				export DOCKER_HOST=tcp://proxy:{{.DockerPort}} PROXYCERT={{.CertPath}}{{if .TimewarpAuth}} HEADER{{end}}
+				export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT={{.CertPath}}{{if .TimewarpAuth}} HEADER{{end}}
 				printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
 				docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 				cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT {{if .TimewarpAuth}}--secret id=auth_header,env=HEADER {{end}}--load --tag=img -
-				docker run {{if .Privileged}}--privileged -e DOCKER_HOST {{end}}--name=container img{{if .RunExitCode}} || { exit {{.RunExitCode}}; } 2>/dev/null{{end}}
+				docker run {{if .Privileged}}--privileged -v=/workspace/proxy_sock:/workspace/proxy_sock -e DOCKER_HOST {{end}}--name=container img{{if .RunExitCode}} || { exit {{.RunExitCode}}; } 2>/dev/null{{end}}
 			'
 			{{- if .UseSyscallMonitor}}
 			echo '=== Build finished, signaling sysgraph to drain ==='
@@ -825,7 +826,6 @@ func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile str
 		"HTTPPort":             "3128",
 		"TLSPort":              "3129",
 		"CtrlPort":             "3127",
-		"DockerPort":           "3130",
 		"CertEnvVars":          proxyCertEnvVars,
 		"CertPath":             path.Join(certDir, "proxy.crt"),
 		"TetragonSysgraphURL":  tetragonSysgraphURL,
