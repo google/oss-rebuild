@@ -517,7 +517,7 @@ var gcbProxyBuildTpl = template.Must(
 			docker cp /Dockerfile build:/Dockerfile
 			docker exec build /bin/sh -euxc '
 				mkdir -p /var/cache/proxy
-				curl http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
+				curl -f --retry 5 --retry-connrefused http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
 				export DOCKER_HOST=tcp://proxy:{{.DockerPort}} PROXYCERT={{.CertPath}}{{if .TimewarpAuth}} HEADER{{end}}
 				printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
 				docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
