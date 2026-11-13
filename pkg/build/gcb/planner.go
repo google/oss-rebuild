@@ -430,11 +430,11 @@ var gcbStandardBuildTpl = template.Must(
 //     network which joins both the same network AND the same network
 //     namespace. So we use the proxy to enforce that all new containers use
 //     the "container:build" network.
-//   - Egress: The build's namespace rejects all output but loopback, the
-//     proxy, and DNS to the configured resolver, so HTTP(S) through the proxy
-//     is the only other way out. Docker's embedded resolver forwards from this
-//     namespace (--dns points it there) and buildkit replaces it in RUN steps
-//     (its [dns] config points those there).
+//   - Egress: The build's namespace redirects non-loopback HTTP, TLS, and DNS
+//     traffic to the proxy and rejects Docker's embedded resolver (127.0.0.11)
+//     and all other non-loopback output. Both /etc/resolv.conf and buildkit's
+//     [dns] config point at the proxy DNS listener, which forwards permitted
+//     queries to the configured resolver.
 //   - User setup: The proxy runs as a dedicated non-root system user inside
 //     the proxy container. Since user namespaces are not shared between
 //     containers, we create the user at the top level and recreate it with the
@@ -466,6 +466,8 @@ var gcbProxyBuildTpl = template.Must(
 			docker network create proxynet
 			useradd --system {{.User}}
 			uid=$(id -u {{.User}})
+			dnsIP=$(getent ahostsv4 {{.DNSServer}})
+			dnsIP=${dnsIP%% *}
 			mkdir -p /workspace/proxy_sock
 			docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
 				useradd --system --non-unique --uid '$uid' {{.User}}
@@ -476,6 +478,8 @@ var gcbProxyBuildTpl = template.Must(
 					-verbose=true \
 					-http_addr=:{{.HTTPPort}} \
 					-tls_addr=:{{.TLSPort}} \
+					-dns_addr=:{{.DNSPort}} \
+					-dns_upstream='$dnsIP':53 \
 					-ctrl_addr=:{{.CtrlPort}} \
 					-docker_addr=unix:///workspace/proxy_sock/docker.sock \
 					-docker_socket=/var/run/docker.sock \
@@ -484,23 +488,28 @@ var gcbProxyBuildTpl = template.Must(
 					-docker_java_truststore=true"
 			'
 			proxyIP=$(docker inspect -f '{{printf "%s" "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"}}' proxy)
-			dnsIP=$(getent ahostsv4 {{.DNSServer}})
-			dnsIP=${dnsIP%% *}
 			docker network connect cloudbuild proxy
 			{{- /* NOTE: File-based mounting does not appear to work here so use an env var. */ -}}
 			{{- if .TimewarpAuth}}
 			(printf 'HEADER='; cat /tmp/auth_header) > /tmp/envfile
 			{{- end}}
-			docker run --detach --name=build --network=proxynet --dns="$dnsIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh {{if .TimewarpAuth}}--env-file /tmp/envfile {{end}}gcr.io/cloud-builders/docker -c 'sleep infinity'
+			docker run --detach --name=build --network=proxynet --dns="$proxyIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh {{if .TimewarpAuth}}--env-file /tmp/envfile {{end}}gcr.io/cloud-builders/docker -c 'sleep infinity'
 			docker exec --privileged build /bin/sh -euxc '
+				mkdir -p /var/cache/proxy
+				curl -f --retry 5 --retry-connrefused http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
+				echo "nameserver '$proxyIP'" > /etc/resolv.conf
+				iptables -t nat -A OUTPUT -o lo -j RETURN
 				iptables -t nat -A OUTPUT -p tcp --dport {{.HTTPPort}} -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport {{.TLSPort}} -j ACCEPT
+				iptables -t nat -A OUTPUT -p udp --dport {{.DNSPort}} -j ACCEPT
+				iptables -t nat -A OUTPUT -p tcp --dport {{.DNSPort}} -j ACCEPT
+				iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination '$proxyIP':{{.DNSPort}}
+				iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':{{.DNSPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':{{.HTTPPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':{{.TLSPort}}
+				iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 				iptables -A OUTPUT -o lo -j ACCEPT
 				iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
-				iptables -A OUTPUT -d '$dnsIP' -p udp --dport 53 -j ACCEPT
-				iptables -A OUTPUT -d '$dnsIP' -p tcp --dport 53 -j ACCEPT
 				iptables -A OUTPUT -j REJECT
 			'
 			{{- if .UseSyscallMonitor}}
@@ -532,10 +541,8 @@ var gcbProxyBuildTpl = template.Must(
 			EOS
 			docker cp /Dockerfile build:/Dockerfile
 			docker exec build /bin/sh -euxc '
-				mkdir -p /var/cache/proxy
-				curl -f --retry 5 --retry-connrefused http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
 				export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT={{.CertPath}}{{if .TimewarpAuth}} HEADER{{end}}
-				printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
+				printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
 				docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 				cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT {{if .TimewarpAuth}}--secret id=auth_header,env=HEADER {{end}}--load --tag=img -
 				docker run {{if .Privileged}}--privileged -v=/workspace/proxy_sock:/workspace/proxy_sock -e DOCKER_HOST {{end}}--name=container img{{if .RunExitCode}} || { exit {{.RunExitCode}}; } 2>/dev/null{{end}}
@@ -852,6 +859,7 @@ func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile str
 		"DNSServer":            p.dnsServer,
 		"HTTPPort":             "3128",
 		"TLSPort":              "3129",
+		"DNSPort":              "3153",
 		"CtrlPort":             "3127",
 		"CertEnvVars":          proxyCertEnvVars,
 		"CertPath":             path.Join(certDir, "proxy.crt"),

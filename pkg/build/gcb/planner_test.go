@@ -1140,6 +1140,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker network create proxynet
 					useradd --system proxyu
 					uid=$(id -u proxyu)
+					dnsIP=$(getent ahostsv4 169.254.169.254)
+					dnsIP=${dnsIP%% *}
 					mkdir -p /workspace/proxy_sock
 					docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
 						useradd --system --non-unique --uid '$uid' proxyu
@@ -1150,6 +1152,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 							-verbose=true \
 							-http_addr=:3128 \
 							-tls_addr=:3129 \
+							-dns_addr=:3153 \
+							-dns_upstream='$dnsIP':53 \
 							-ctrl_addr=:3127 \
 							-docker_addr=unix:///workspace/proxy_sock/docker.sock \
 							-docker_socket=/var/run/docker.sock \
@@ -1158,19 +1162,24 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 							-docker_java_truststore=true"
 					'
 					proxyIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' proxy)
-					dnsIP=$(getent ahostsv4 169.254.169.254)
-					dnsIP=${dnsIP%% *}
 					docker network connect cloudbuild proxy
-					docker run --detach --name=build --network=proxynet --dns="$dnsIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh gcr.io/cloud-builders/docker -c 'sleep infinity'
+					docker run --detach --name=build --network=proxynet --dns="$proxyIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh gcr.io/cloud-builders/docker -c 'sleep infinity'
 					docker exec --privileged build /bin/sh -euxc '
+						mkdir -p /var/cache/proxy
+						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
+						echo "nameserver '$proxyIP'" > /etc/resolv.conf
+						iptables -t nat -A OUTPUT -o lo -j RETURN
 						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p tcp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination '$proxyIP':3153
+						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
 						iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p udp --dport 53 -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p tcp --dport 53 -j ACCEPT
 						iptables -A OUTPUT -j REJECT
 					'
 					mkdir -p /workspace/tetragon/
@@ -1189,10 +1198,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 
 					docker cp /Dockerfile build:/Dockerfile
 					docker exec build /bin/sh -euxc '
-						mkdir -p /var/cache/proxy
-						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
 						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt
-						printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
+						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
 						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --load --tag=img -
 						docker run --name=container img
@@ -1232,6 +1239,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker network create proxynet
 					useradd --system proxyu
 					uid=$(id -u proxyu)
+					dnsIP=$(getent ahostsv4 169.254.169.254)
+					dnsIP=${dnsIP%% *}
 					mkdir -p /workspace/proxy_sock
 					docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
 						useradd --system --non-unique --uid '$uid' proxyu
@@ -1242,6 +1251,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 							-verbose=true \
 							-http_addr=:3128 \
 							-tls_addr=:3129 \
+							-dns_addr=:3153 \
+							-dns_upstream='$dnsIP':53 \
 							-ctrl_addr=:3127 \
 							-docker_addr=unix:///workspace/proxy_sock/docker.sock \
 							-docker_socket=/var/run/docker.sock \
@@ -1250,20 +1261,25 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 							-docker_java_truststore=true"
 					'
 					proxyIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' proxy)
-					dnsIP=$(getent ahostsv4 169.254.169.254)
-					dnsIP=${dnsIP%% *}
 					docker network connect cloudbuild proxy
 					(printf 'HEADER='; cat /tmp/auth_header) > /tmp/envfile
-					docker run --detach --name=build --network=proxynet --dns="$dnsIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh --env-file /tmp/envfile gcr.io/cloud-builders/docker -c 'sleep infinity'
+					docker run --detach --name=build --network=proxynet --dns="$proxyIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh --env-file /tmp/envfile gcr.io/cloud-builders/docker -c 'sleep infinity'
 					docker exec --privileged build /bin/sh -euxc '
+						mkdir -p /var/cache/proxy
+						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
+						echo "nameserver '$proxyIP'" > /etc/resolv.conf
+						iptables -t nat -A OUTPUT -o lo -j RETURN
 						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p tcp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination '$proxyIP':3153
+						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
 						iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p udp --dport 53 -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p tcp --dport 53 -j ACCEPT
 						iptables -A OUTPUT -j REJECT
 					'
 					cat <<'EOS' > /Dockerfile
@@ -1271,10 +1287,8 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 
 					docker cp /Dockerfile build:/Dockerfile
 					docker exec build /bin/sh -euxc '
-						mkdir -p /var/cache/proxy
-						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
 						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt HEADER
-						printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
+						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
 						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --secret id=auth_header,env=HEADER --load --tag=img -
 						docker run --name=container img
