@@ -1177,10 +1177,19 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -P OUTPUT DROP
 						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
-						iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3129 -j ACCEPT
+						iptables -A OUTPUT -p udp -d '$proxyIP' --dport 3153 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3153 -j ACCEPT
 						iptables -A OUTPUT -j REJECT
+						if ip6tables -L OUTPUT >/dev/null 2>&1; then
+							ip6tables -P OUTPUT DROP
+							ip6tables -A OUTPUT -o lo -j ACCEPT
+							ip6tables -A OUTPUT -j REJECT
+						fi
 					'
 					mkdir -p /workspace/tetragon/
 					export TID=$(docker run --name=tetragon --detach --pid=host --cgroupns=host --privileged -v=/workspace/tetragon/:/workspace/tetragon/ -v=/sys/kernel/btf/vmlinux:/var/lib/tetragon/btf quay.io/cilium/tetragon:v1.4.1 /usr/bin/tetragon --tracing-policy-dir=/workspace/tetragon/ --server-address=unix:///workspace/tetragon/tetragon.sock --rb-size=10M --rb-queue-size=10M --event-queue-size=10000000)
@@ -1277,10 +1286,19 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -P OUTPUT DROP
 						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
-						iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3129 -j ACCEPT
+						iptables -A OUTPUT -p udp -d '$proxyIP' --dport 3153 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3153 -j ACCEPT
 						iptables -A OUTPUT -j REJECT
+						if ip6tables -L OUTPUT >/dev/null 2>&1; then
+							ip6tables -P OUTPUT DROP
+							ip6tables -A OUTPUT -o lo -j ACCEPT
+							ip6tables -A OUTPUT -j REJECT
+						fi
 					'
 					cat <<'EOS' > /Dockerfile
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`

@@ -507,10 +507,19 @@ var gcbProxyBuildTpl = template.Must(
 				iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':{{.DNSPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':{{.HTTPPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':{{.TLSPort}}
+				iptables -P OUTPUT DROP
 				iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 				iptables -A OUTPUT -o lo -j ACCEPT
-				iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
+				iptables -A OUTPUT -p tcp -d '$proxyIP' --dport {{.HTTPPort}} -j ACCEPT
+				iptables -A OUTPUT -p tcp -d '$proxyIP' --dport {{.TLSPort}} -j ACCEPT
+				iptables -A OUTPUT -p udp -d '$proxyIP' --dport {{.DNSPort}} -j ACCEPT
+				iptables -A OUTPUT -p tcp -d '$proxyIP' --dport {{.DNSPort}} -j ACCEPT
 				iptables -A OUTPUT -j REJECT
+				if ip6tables -L OUTPUT >/dev/null 2>&1; then
+					ip6tables -P OUTPUT DROP
+					ip6tables -A OUTPUT -o lo -j ACCEPT
+					ip6tables -A OUTPUT -j REJECT
+				fi
 			'
 			{{- if .UseSyscallMonitor}}
 			mkdir -p /workspace/tetragon/
