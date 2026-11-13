@@ -393,13 +393,10 @@ var gcbStandardBuildTpl = template.Must(
 //     is the only other way out. Docker's embedded resolver forwards from this
 //     namespace (--dns points it there) and buildkit replaces it in RUN steps
 //     (its [dns] config points those there).
-//   - User setup: We use the iptables' owner module feature of redirecting
-//     traffic based on the UID of the originating process. To do so here,
-//     though, we need a user/uid that's shared across the proxy and build
-//     containers. The user namespaces are not shared between the containers so
-//     we cannot refer to the user by name from one if it's created by the
-//     other. Creating a user at the top-level, recreating it in the proxy, and
-//     using the uid in the build satisfies our constraints.
+//   - User setup: The proxy runs as a dedicated non-root system user inside
+//     the proxy container. Since user namespaces are not shared between
+//     containers, we create the user at the top level and recreate it with the
+//     same UID inside the proxy container.
 //   - Docker socket access: For the proxy to read and write to the docker
 //     socket, it needs to be part of the owning user (root) or group
 //     (host-defined "docker" group unknown within the container). Associating
@@ -456,7 +453,6 @@ var gcbProxyBuildTpl = template.Must(
 			docker exec --privileged build /bin/sh -euxc '
 				iptables -t nat -A OUTPUT -p tcp --dport {{.HTTPPort}} -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport {{.TLSPort}} -j ACCEPT
-				iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner '$uid' -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':{{.HTTPPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':{{.TLSPort}}
 				iptables -A OUTPUT -o lo -j ACCEPT

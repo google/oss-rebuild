@@ -959,7 +959,6 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker exec --privileged build /bin/sh -euxc '
 						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
-						iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner '$uid' -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
 						iptables -A OUTPUT -o lo -j ACCEPT
@@ -1050,7 +1049,6 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker exec --privileged build /bin/sh -euxc '
 						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
-						iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner '$uid' -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
 						iptables -A OUTPUT -o lo -j ACCEPT
