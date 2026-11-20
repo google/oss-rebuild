@@ -3,6 +3,14 @@
  SPDX-License-Identifier: Apache-2.0
 */}}
 {{- define "def"}}<span class="info" tabindex="0" data-tip="{{.}}">?</span>{{end}}
+{{- define "range-picker"}}
+<div class="chips range-picker" role="radiogroup" aria-label="Chart range" hidden>
+    <input type="radio" class="tab-radio" name="range" id="range-7" value="7"><label class="chip" for="range-7">7d</label>
+    <input type="radio" class="tab-radio" name="range" id="range-30" value="30" checked><label class="chip" for="range-30">30d</label>
+    <input type="radio" class="tab-radio" name="range" id="range-90" value="90"><label class="chip" for="range-90">90d</label>
+    <input type="radio" class="tab-radio" name="range" id="range-0" value="0"><label class="chip" for="range-0">All</label>
+</div>
+{{- end}}
 {{- define "ecocards"}}
 <div class="eco-cards">
     {{range .}}
@@ -11,7 +19,7 @@
         <div class="figure"><span class="figure-value">{{num .Reproduced}}</span><span class="figure-pct">{{.Pct}}%</span></div>
         <div class="figure-label">reproduced of {{num .Attempted}} attempted, {{num .InScope}} in scope</div>
         {{template "standing" .}}
-        <div class="chart" data-chart="growth" data-src="overview" data-eco="{{.Ecosystem}}" data-label="{{.Ecosystem}} packages reproduced at any version over time"></div>
+        <div class="chart" data-chart="growth" data-src="overview" data-range data-eco="{{.Ecosystem}}" data-label="{{.Ecosystem}} packages reproduced at any version over time"></div>
         <div class="chart-note">Reproduced at any version, cumulative: {{num .EverBuilt}}</div>
     </section>
     {{end}}

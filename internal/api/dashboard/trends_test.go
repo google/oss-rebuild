@@ -141,7 +141,7 @@ func TestCoverageRendersCohorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A tier past the ecosystem's size reads All N, and a weak tier is marked.
-	for _, want := range []string{`>Top 100<`, `>All 300<`, `tier-row weak`, `data-chart="releases"`, `id="releases"`, `cost-llm`, `>69%<`, `10.8 core-h`} {
+	for _, want := range []string{`>Top 100<`, `>All 300<`, `tier-row weak`, `class="chips range-picker"`, `data-src="overview" data-range`, `data-chart="releases"`, `id="releases"`, `cost-llm`, `>69%<`, `10.8 core-h`} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("rendered coverage lacks %s", want)
 		}

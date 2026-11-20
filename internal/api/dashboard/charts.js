@@ -125,7 +125,8 @@
   // byDay gap-fills whole UTC days from start to end so the axis is
   // proportional to time.
   function byDay(data) {
-    const have = new Map(data.Days.map(d => [d.Day, d]));
+    const have = new Map((data.Days || []).map(d => [d.Day, d]));
+    if (!data.Start && !have.size) return [];
     const out = [];
     for (let t = Math.floor(data.Start / DAY) * DAY; t <= data.End; t += DAY) {
       out.push({t, d: have.get(iso(t)) || {}});
@@ -136,6 +137,7 @@
   // columns: completed builds per day, succeeded under failed.
   function columns(el, data) {
     const days = byDay(data);
+    if (!days.length) return null;
     const c = frame(el, +el.dataset.h || 160, {t: 10, r: 4, b: 24, l: 40});
     const {g, iw, ih} = c;
     const top = yAxis(c, Math.max(1, ...days.map(({d}) => (d.Succeeded || 0) + (d.Failed || 0))));
@@ -184,9 +186,10 @@
     const y = v => ih - (v / top) * ih;
     hline(c, 'grid', 0);
     text(g, {class: 'tick', x: 0, y: -5}, `${num.format(e.InScope)} in scope`);
-    const d = `M0,${ih}` + pts.map(([t, v]) => `H${x(t)}V${y(v)}`).join('') + `H${iw}`;
+    const v0 = pts.findLast(p => p[0] <= t0)?.[1] || 0;
+    const d = `M0,${y(v0)}` + pts.filter(([t]) => t > t0).map(([t, v]) => `H${x(t)}V${y(v)}`).join('') + `H${iw}`;
     const plot = svg('g', {class: 'reveal'}, g);
-    svg('path', {class: 'area ok', d: `${d}V${ih}Z`}, plot);
+    svg('path', {class: 'area ok', d: `${d}V${ih}H0Z`}, plot);
     svg('path', {class: 'line ok', d}, plot);
     svg('circle', {class: 'dot ok', cx: iw, cy: y(last), r: 4}, plot);
     hline(c, 'axis', ih);
@@ -208,6 +211,7 @@
   // spark: one daily measure as a quiet line with the latest day marked.
   function spark(el, data) {
     const days = byDay(data);
+    if (!days.length) return null;
     const fmt = formats[el.dataset.fmt] || formats.num;
     const vals = days.map(({d}) => d[el.dataset.field] || 0);
     const c = frame(el, +el.dataset.h || 34, {t: 5, r: 5, b: 3, l: 1});
@@ -399,19 +403,58 @@
     return c;
   }
 
+  // slice narrows a time-series payload to the last days calendar days, or
+  // returns data unchanged when days is 0.
+  function slice(form, data, days) {
+    if (!days) return data;
+    const end = form === 'growth' ? data.Activity.End : data.End;
+    const start = form === 'growth' ? data.Activity.Start : data.Start;
+    const floor = Math.floor(end / DAY) * DAY - (days - 1) * DAY;
+    const t0 = start ? Math.max(start, floor) : floor;
+    if (form === 'columns' || form === 'spark') {
+      const from = iso(t0);
+      return {...data, Start: t0, Days: (data.Days || []).filter(d => d.Day >= from)};
+    }
+    if (form === 'growth') {
+      return {...data, Activity: {...data.Activity, Start: t0}};
+    }
+    if (form === 'series') {
+      return {
+        ...data,
+        Start: t0,
+        Series: (data.Series || []).map(sr => {
+          const pts = sr.Points || [];
+          const kept = pts.filter(p => p[0] >= t0);
+          if (!kept.length || kept[0][0] > t0) {
+            const prev = pts.findLast(p => p[0] <= t0);
+            if (prev) kept.unshift([t0, prev[1]]);
+          }
+          return {...sr, Points: kept};
+        }),
+      };
+    }
+    return data;
+  }
+
   const forms = {columns, growth, spark, hist, releases, series};
   const parsed = new Map();
   function source(id) {
     if (!parsed.has(id)) parsed.set(id, JSON.parse(document.getElementById(id).textContent));
     return parsed.get(id);
   }
+  const charts = [...document.querySelectorAll('[data-chart]')];
+  const ranged = charts.filter(el => 'range' in el.dataset);
+  const picker = document.querySelector('.range-picker');
+  let rangeDays = 0;
   const drawn = new WeakMap();
   function draw(el, animate) {
     const w = el.clientWidth;
-    if (!w || drawn.get(el) === w) return;
-    drawn.set(el, w);
+    const days = 'range' in el.dataset ? rangeDays : 0;
+    const key = `${w}:${days}`;
+    if (!w || drawn.get(el) === key) return;
+    drawn.set(el, key);
     el.replaceChildren();
-    const c = forms[el.dataset.chart](el, source(el.dataset.src));
+    const c = forms[el.dataset.chart](el, slice(el.dataset.chart, source(el.dataset.src), days));
     if (!c) return;
     if (animate) c.s.classList.add('enter');
     // The whole container is the hover area. The pointer's plot position,
@@ -428,7 +471,37 @@
       hideTip();
     };
   }
-  const charts = [...document.querySelectorAll('[data-chart]')];
+  if (picker && ranged.length) {
+    const span = Math.max(0, ...ranged.map(el => {
+      const d = source(el.dataset.src);
+      const a = el.dataset.chart === 'growth' ? d.Activity : d;
+      return a.Start && a.End ? (a.End - a.Start) / DAY : 0;
+    }));
+    const inputs = [...picker.querySelectorAll('input[name="range"]')];
+    const visible = [];
+    for (const inp of inputs) {
+      const v = +inp.value;
+      // Hide fixed windows at least as long as the snapshot's span, since All already covers them.
+      const hide = v > 0 && v >= span;
+      inp.hidden = inp.nextElementSibling.hidden = hide;
+      if (!hide) visible.push(inp);
+    }
+    if (visible.length > 1) {
+      picker.hidden = false;
+      const key = 'oss-rebuild-range';
+      const saved = (() => { try { return sessionStorage.getItem(key); } catch { return null; } })();
+      const pick = visible.find(i => i.value === saved) || visible.find(i => i.defaultChecked) || visible[visible.length - 1];
+      pick.checked = true;
+      rangeDays = +pick.value;
+      picker.addEventListener('change', () => {
+        const sel = picker.querySelector('input[name="range"]:checked');
+        if (!sel) return;
+        rangeDays = +sel.value;
+        try { sessionStorage.setItem(key, sel.value); } catch {}
+        ranged.forEach(el => draw(el, false));
+      });
+    }
+  }
   charts.forEach(el => draw(el, true));
   // Redraw at a new width, without the entrance.
   new ResizeObserver(() => charts.forEach(el => draw(el, false))).observe(document.body);
