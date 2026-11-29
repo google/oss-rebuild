@@ -338,6 +338,12 @@ func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error
 }
 
 func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.BasicClient, id string) {
+	patchset := d.leasePatchSet(id)
+	defer patchset.Unlock()
+	if len(patchset.Patches) > 0 {
+		log.Printf("Active patches applied for %s", id)
+		return
+	}
 	dfs := dockerfs.Filesystem{Client: dockerClient, Container: id}
 	certBytes := cert.ToPEM(&d.cert)
 	// NOTE: This doesn't need to be cleaned up due to the enclosing volume
@@ -419,12 +425,6 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 		}
 	}
 	if customFilesFailed {
-		return
-	}
-	patchset := d.leasePatchSet(id)
-	defer patchset.Unlock()
-	if len(patchset.Patches) > 0 {
-		log.Printf("Active patches applied for %s", id)
 		return
 	}
 	truststorePatch, err := truststoreCertPatch(dfs, certBytes)

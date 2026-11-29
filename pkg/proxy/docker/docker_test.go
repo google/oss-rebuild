@@ -1292,6 +1292,41 @@ func TestProxyUpgradedConnection(t *testing.T) {
 	}
 }
 
+func TestRestartPatchedContainer(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+	ps := ctp.leasePatchSet("def")
+	ps.Patches = []patch{{}}
+	ps.Unlock()
+
+	var mu sync.Mutex
+	var paths []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.RequestURI)
+		mu.Unlock()
+		if r.RequestURI == "/containers/abc/json" {
+			_, _ = w.Write([]byte(`{"Id":"def"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	proxy := httptest.NewServer(must(ctp.NewProxyServer(backend.URL)))
+	defer proxy.Close()
+
+	resp := must(proxy.Client().Post(proxy.URL+"/containers/abc/restart", "", http.NoBody))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	want := []string{"/containers/abc/json", "/containers/abc/restart"}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(paths, want) {
+		t.Fatalf("backend calls = %v, want %v", paths, want)
+	}
+}
+
 func TestDockerRouting(t *testing.T) {
 	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
 		EnvVars: []string{"PROXY_TEST=1"},
