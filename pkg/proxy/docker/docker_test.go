@@ -725,6 +725,56 @@ func TestUnpatchDuringCommit(t *testing.T) {
 	orFail(t, <-outcome) // PUT /archive?path=/etc/ssl
 }
 
+func TestUnpatchDuringCommitWithEnvVars(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+		EnvVars:           []string{"HTTP_PROXY=http://proxy:3128"},
+		TruststoreEnvVars: []string{"SSL_CERT_FILE"},
+	}))
+	l := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer l.Close()
+	osHeader, osTar := statAndOpen(t, "os-release", "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.16.0\n", "")
+	certHeader, certTar := statAndOpen(t, "cert.pem", "", "")
+	_, newCertTar := statAndOpen(t, "cert.pem", string(PEM), "")
+	wants := []httpCall{
+		// Start container.
+		{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+		{"/containers/def/archive?path=%2Fvar%2Fcache%2Fproxy.crt", http.Response{StatusCode: http.StatusNotFound}},
+		{"/containers/def/archive?path=%2Fvar%2Fcache", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fkaniko", http.Response{StatusCode: http.StatusNotFound}},
+		{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Header: osHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Body: osTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Header: certHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: certTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
+		// Commit container: revert truststore before temp commit, then repatch.
+		{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: newCertTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def", "Config": {"Env": ["USER_VAR=1", "HTTP_PROXY=http://proxy:3128", "SSL_CERT_FILE=/var/cache/proxy.crt"]}}`))}},
+		{"/commit?container=def", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "sha256:tempimg"}`))}},
+		{"/containers/create", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "tempcnt"}`))}},
+		{"/commit?container=tempcnt", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "sha256:final"}`))}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+	}
+	outcome := make(chan error, len(wants)+1)
+	go fakeHTTPCalls(l, wants, outcome)
+	proxy := httptest.NewServer(must(ctp.NewProxyServer("http://" + l.Addr().String())))
+	defer proxy.Close()
+
+	for _, path := range []string{"/containers/abc/start", "/commit?container=abc"} {
+		resp := must(proxy.Client().Post(proxy.URL+path, "", http.NoBody))
+		_, _ = io.ReadAll(resp.Body)
+		must1(resp.Body.Close())
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+	for range wants {
+		must1(<-outcome)
+	}
+}
+
 func TestPatchOnStartWithJavaEnv(t *testing.T) {
 	ctp, _ := NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{JavaTruststoreEnvVar: true})
 	sock := tempSocketName(t)
