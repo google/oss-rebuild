@@ -16,14 +16,15 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/google/oss-rebuild/internal/httpx"
 )
 
 var PEM = []byte(`-----BEGIN CERTIFICATE-----
@@ -144,10 +145,13 @@ func must[T any](v T, err error) T {
 
 func setupProxy(t *testing.T, sockName string, dtp *ContainerTruststorePatcher) net.Conn {
 	t.Helper()
-	transport := must(httpx.NewBoundEndpointTransport(sockName))
-	c := must(net.Dial("unix", sockName))
-	clientIn, clientOut := net.Pipe()
-	go dtp.proxyRequest(clientOut, c, transport)
+	proxySock := tempSocketName(t)
+	ln := must(net.Listen("unix", proxySock))
+	srv := &http.Server{Handler: must(dtp.NewProxyServer("unix://" + sockName))}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+	clientIn := must(net.Dial("unix", proxySock))
+	t.Cleanup(func() { _ = clientIn.Close() })
 	return clientIn
 }
 
@@ -305,15 +309,23 @@ func TestProxyRejectsNonCanonicalPaths(t *testing.T) {
 	}
 	must1(err)
 
-	for _, rawPath := range []string{"//containers/create", "/foo/../containers/create"} {
+	for _, rawPath := range []string{
+		"//containers/create",
+		"/foo/../containers/create",
+		"/containers%2F%2Fcreate",
+		"/foo/%2e%2e/containers/create",
+	} {
 		conn := must(net.Dial("unix", proxySock))
 		rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", rawPath)
 		must(io.WriteString(conn, rawReq))
 		resp := must(http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost}))
 		resp.Body.Close()
 		conn.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("POST %s: status = %d, want 400", rawPath, resp.StatusCode)
+		if resp.StatusCode != http.StatusTemporaryRedirect {
+			t.Errorf("POST %s: status = %d, want 307", rawPath, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Location"); got != "/containers/create" {
+			t.Errorf("POST %s: Location = %q, want /containers/create", rawPath, got)
 		}
 	}
 	if backendCalled.Load() {
@@ -489,7 +501,7 @@ func TestUnpatchDuringExport(t *testing.T) {
 		{"/containers/abc/export", http.Response{StatusCode: http.StatusOK, Body: http.NoBody}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK, Body: http.NoBody}},
 	}
-	outcome := make(chan error, 1)
+	outcome := make(chan error, len(wants)+1)
 	go fakeHTTPCalls(l, wants, outcome)
 	// Ping daemon.
 	clientIn := setupProxy(t, sock, ctp)
@@ -521,6 +533,7 @@ func TestUnpatchDuringExport(t *testing.T) {
 	orFail(t, <-outcome) // GET /containers/abc/json
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/var/cache/proxy.crt
 	orFail(t, <-outcome) // PUT /containers/def/archive?path=/var/cache
+	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/kaniko
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/etc/os-release
 	orFail(t, <-outcome) // GET /containers/def/archive?path=/etc/os-release
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/etc/ssl/cert.pem
@@ -585,7 +598,7 @@ func TestUnpatchDuringCommit(t *testing.T) {
 		{"/commit?container=abc", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "sha256:foo"}`))}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK, Body: http.NoBody}},
 	}
-	outcome := make(chan error, 1)
+	outcome := make(chan error, len(wants)+1)
 	go fakeHTTPCalls(l, wants, outcome)
 	// Ping daemon.
 	clientIn := setupProxy(t, sock, ctp)
@@ -617,6 +630,7 @@ func TestUnpatchDuringCommit(t *testing.T) {
 	orFail(t, <-outcome) // GET /containers/abc/json
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/var/cache/proxy.crt
 	orFail(t, <-outcome) // PUT /containers/def/archive?path=/var/cache
+	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/kaniko
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/etc/os-release
 	orFail(t, <-outcome) // GET /containers/def/archive?path=/etc/os-release
 	orFail(t, <-outcome) // HEAD /containers/def/archive?path=/etc/ssl/cert.pem
@@ -1074,5 +1088,237 @@ func TestNetworkOverrideOnCreate(t *testing.T) {
 	}
 	if _, ok := spec.NetworkingConfig["EndpointsConfig"]; ok {
 		t.Errorf("Unexpected EndpointsConfig in forwarded spec: %s", got)
+	}
+}
+
+func TestProxyUpgradedConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		path         string
+		upgrade      string
+		reqBody      string
+		serverBanner string
+		pipelined    string
+		more         string
+	}{
+		{
+			name:         "h2c",
+			path:         "/grpc",
+			upgrade:      "h2c",
+			serverBanner: "server-hello",
+			pipelined:    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+			more:         "more-frames",
+		},
+		{
+			name:         "tcp_with_body",
+			path:         "/v1.55/exec/123/start",
+			upgrade:      "tcp",
+			reqBody:      `{"Detach":false,"Tty":false}`,
+			serverBanner: "exec-stdout",
+			pipelined:    "pipelined-stdin-",
+			more:         "more-stdin",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+			sock := tempSocketName(t)
+			l := must(net.Listen("unix", sock))
+			defer l.Close()
+
+			serverGotBody := make(chan string, 1)
+			serverGotStream := make(chan string, 1)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				body, _ := io.ReadAll(req.Body)
+				serverGotBody <- string(body)
+				if req.Header.Get("Upgrade") != tc.upgrade {
+					return
+				}
+				_, _ = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n%s", tc.upgrade, tc.serverBanner)
+				rest, _ := io.ReadAll(br)
+				serverGotStream <- string(rest)
+			}()
+
+			clientIn := setupProxy(t, sock, ctp)
+			// Pipeline post-upgrade bytes with the request so the proxy's buffered reader holds them.
+			rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: %s\r\nContent-Length: %d\r\n\r\n%s%s", tc.path, tc.upgrade, len(tc.reqBody), tc.reqBody, tc.pipelined)
+			must(io.WriteString(clientIn, rawReq))
+
+			clientBuf := bufio.NewReader(clientIn)
+			resp := must(http.ReadResponse(clientBuf, &http.Request{Method: http.MethodPost}))
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusSwitchingProtocols)
+			}
+			gotServer := make([]byte, len(tc.serverBanner))
+			must(io.ReadFull(clientBuf, gotServer))
+			if string(gotServer) != tc.serverBanner {
+				t.Fatalf("server stream = %q, want %q", gotServer, tc.serverBanner)
+			}
+
+			must(io.WriteString(clientIn, tc.more))
+			must1(clientIn.Close())
+
+			if got := <-serverGotBody; got != tc.reqBody {
+				t.Fatalf("upgrade request body = %q, want %q", got, tc.reqBody)
+			}
+			if got, want := <-serverGotStream, tc.pipelined+tc.more; got != want {
+				t.Fatalf("client stream = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestDockerRouting(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+		EnvVars: []string{"PROXY_TEST=1"},
+	}))
+
+	var mu sync.Mutex
+	var resolved []string
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/containers/create") {
+			if body, _ := io.ReadAll(r.Body); bytes.Contains(body, []byte("PROXY_TEST=1")) {
+				resolved = append(resolved, "create-patched")
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/prefix/containers/"); ok {
+			if id, ok := strings.CutSuffix(rest, "/json"); ok && !strings.Contains(id, "/") {
+				resolved = append(resolved, id)
+				_, _ = w.Write([]byte(`{"Id":"resolved-` + id + `"}`))
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backendSrv.Close()
+
+	// Exercise routing with an upstream base-path prefix too.
+	proxySrv := httptest.NewServer(must(ctp.NewProxyServer(backendSrv.URL + "/prefix")))
+	defer proxySrv.Close()
+
+	for _, tc := range []struct {
+		method      string
+		path        string
+		body        string
+		wantStatus  int
+		wantResolve string
+	}{
+		{http.MethodPost, "/containers/abc/start", "", http.StatusOK, "abc"},
+		{http.MethodPost, "/v1.41/containers/my-cnt/start", "", http.StatusOK, "my-cnt"},
+		{http.MethodPost, "/v1.43./containers/my-cnt/start", "", http.StatusOK, "my-cnt"},
+		{http.MethodPost, "/containers%2Fmy-cnt%2Fstart", "", http.StatusOK, "my-cnt"},
+		{http.MethodPost, "/containers%2Fcreate", `{"HostConfig":{}}`, http.StatusOK, "create-patched"},
+		{http.MethodPost, "/v1.43./containers/create", `{"HostConfig":{}}`, http.StatusOK, "create-patched"},
+		{http.MethodGet, "/v1.41/containers/my-cnt/start", "", http.StatusOK, ""},
+		{http.MethodPost, "/containers//start", "", http.StatusTemporaryRedirect, ""},
+		{http.MethodPost, "/containers/abc/start/extra", "", http.StatusOK, ""},
+		{http.MethodPost, "/commit?container=c1", "{}", http.StatusOK, "c1"},
+		{http.MethodPost, "/v1.55/commit?container=c2", "{}", http.StatusOK, "c2"},
+		// /volumes/commit must not treat /volumes as an API version prefix.
+		{http.MethodPost, "/volumes/commit?container=c3", "{}", http.StatusOK, ""},
+	} {
+		mu.Lock()
+		resolved = nil
+		mu.Unlock()
+
+		// Use a raw TCP connection so http.Client does not clean "/containers//start".
+		conn := must(net.Dial("tcp", proxySrv.Listener.Addr().String()))
+		rawReq := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: docker\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", tc.method, tc.path, len(tc.body), tc.body)
+		must(io.WriteString(conn, rawReq))
+		resp := must(http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: tc.method}))
+		resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.wantStatus)
+		}
+
+		mu.Lock()
+		gotResolved := slices.Clone(resolved)
+		mu.Unlock()
+		var wantResolved []string
+		if tc.wantResolve != "" {
+			wantResolved = []string{tc.wantResolve}
+		}
+		if !slices.Equal(gotResolved, wantResolved) {
+			t.Errorf("%s %s: resolved = %v, want %v", tc.method, tc.path, gotResolved, wantResolved)
+		}
+	}
+}
+
+func TestChunkedHeaderFlushedBeforeBody(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+
+	unblockExit := make(chan struct{})
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Transfer-Encoding", "chunked")
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		<-unblockExit
+		_, _ = w.Write([]byte(`{"StatusCode":0}`))
+	}))
+	defer backendSrv.Close()
+
+	proxySrv := httptest.NewServer(must(ctp.NewProxyServer(backendSrv.URL)))
+	defer proxySrv.Close()
+
+	resp := must(proxySrv.Client().Post(proxySrv.URL+"/v1.56/containers/abc/wait?condition=next-exit", "", http.NoBody))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wait status = %d, want 200", resp.StatusCode)
+	}
+	close(unblockExit)
+	body := must(io.ReadAll(resp.Body))
+	if string(body) != `{"StatusCode":0}` {
+		t.Fatalf("wait body = %q, want %q", body, `{"StatusCode":0}`)
+	}
+}
+
+func TestRejectProxyFormAndConnectRequests(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+
+	var backendCalled atomic.Bool
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalled.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backendSrv.Close()
+
+	proxySrv := httptest.NewServer(must(ctp.NewProxyServer(backendSrv.URL)))
+	defer proxySrv.Close()
+
+	proxyAddr := proxySrv.Listener.Addr().String()
+	backendAddr := backendSrv.Listener.Addr().String()
+
+	conn := must(net.Dial("tcp", proxyAddr))
+	defer conn.Close()
+	must(fmt.Fprintf(conn, "GET %s/v1.41/containers/abc/export HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", backendSrv.URL, backendAddr))
+	resp := must(http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet}))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("proxy-form status = %d, want 400", resp.StatusCode)
+	}
+
+	conn2 := must(net.Dial("tcp", proxyAddr))
+	defer conn2.Close()
+	must(fmt.Fprintf(conn2, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", backendAddr, backendAddr))
+	if _, err := http.ReadResponse(bufio.NewReader(conn2), &http.Request{Method: http.MethodConnect}); err == nil {
+		t.Fatal("expected CONNECT request to be rejected")
+	}
+	if backendCalled.Load() {
+		t.Fatal("backend should not have been contacted")
 	}
 }

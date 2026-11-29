@@ -26,9 +26,7 @@ package docker
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -39,7 +37,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	re "regexp"
 	"strings"
@@ -47,6 +44,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/elazarl/goproxy"
 	"github.com/google/oss-rebuild/internal/httpx"
 	"github.com/google/oss-rebuild/internal/proxy/dockerfs"
 	"github.com/google/oss-rebuild/pkg/proxy/cert"
@@ -71,26 +69,6 @@ const (
 	// The path to the docker proxy that can be bound within a container to make docker calls.
 	proxySocketPath = "/var/cache/proxy.sock"
 )
-
-func readChunks(r io.Reader) chan []byte {
-	c := make(chan []byte, 2)
-	go func() {
-		b := make([]byte, 1024)
-		for {
-			n, err := r.Read(b)
-			if n > 0 {
-				cpy := make([]byte, n)
-				copy(cpy, b[:n])
-				c <- cpy
-			}
-			if err != nil {
-				c <- nil
-				break
-			}
-		}
-	}()
-	return c
-}
 
 type containerNotFoundError struct{ string }
 
@@ -151,52 +129,13 @@ func trimQuotes(in string) string {
 	return in
 }
 
-type actionType int
+// Matches Moby's versionMatcher ("/v{version:[0-9.]+}").
+// https://github.com/moby/moby/blob/v28.5.2/api/server/server.go#L23
+var apiVersionPattern = re.MustCompile(`^v[0-9.]+$`)
 
-const (
-	noAction actionType = iota
-	patchEnvVarsDuring
-	patchTruststoreBefore
-	unpatchTruststoreDuring
-	unpatchTruststoreAndEnvVarsDuring
-)
+type proxiedKey struct{}
 
-var (
-	containerCreatePattern  = re.MustCompile(`^(/v[^/]+)?/containers/create$`)
-	containerStartPattern   = re.MustCompile(`^(/v[^/]+)?/containers/([^/]+)/start$`)
-	containerExportPattern  = re.MustCompile(`^(/v[^/]+)?/containers/([^/]+)/export$`)
-	containerRestartPattern = re.MustCompile(`^(/v[^/]+)?/containers/([^/]+)/restart$`)
-	containerUnpausePattern = re.MustCompile(`^(/v[^/]+)?/containers/([^/]+)/unpause$`)
-	commitPattern           = re.MustCompile(`^(/v[^/]+)?/commit$`)
-)
-
-// getActionType determines the actionType that should be taken along with the container ID on which the action should be taken.
-func getActionType(req *http.Request) (actionType, string) {
-	path := req.URL.Path
-	switch {
-	case containerCreatePattern.MatchString(path): // URI: /containers/create
-		return patchEnvVarsDuring, ""
-	case containerStartPattern.MatchString(path): // URI: /containers/<id>/start
-		return patchTruststoreBefore, containerStartPattern.FindStringSubmatch(path)[2]
-	case containerRestartPattern.MatchString(path): // URI: /containers/<id>/restart
-		return patchTruststoreBefore, containerRestartPattern.FindStringSubmatch(path)[2]
-	case containerUnpausePattern.MatchString(path): // URI: /containers/<id>/unpause
-		return patchTruststoreBefore, containerUnpausePattern.FindStringSubmatch(path)[2]
-	case containerExportPattern.MatchString(path): // URI: /containers/<id>/export
-		return unpatchTruststoreDuring, containerExportPattern.FindStringSubmatch(path)[2]
-	case commitPattern.MatchString(path): // URI: /commit?container=<id>
-		return unpatchTruststoreAndEnvVarsDuring, req.URL.Query().Get("container")
-	default:
-		return noAction, ""
-	}
-}
-
-var (
-	httpBadRequestResponse          = []byte("HTTP/1.1 400 Bad Request\r\n\r\n")
-	httpInternalServerErrorResponse = []byte("HTTP/1.1 500 Internal Server Error\r\n\r\n")
-	httpNotFoundResponse            = []byte("HTTP/1.1 404 Not Found\r\n\r\n")
-	nullJSONBody                    = []byte("null\n")
-)
+var nullJSONBody = []byte("null\n")
 
 type patch struct {
 	Before *dockerfs.File
@@ -522,22 +461,76 @@ func repatchContainer(dfs *dockerfs.Filesystem, id string, patchset *patchSet) {
 	}
 }
 
+// NewProxyServer constructs a goproxy.ProxyHttpServer configured to proxy and
+// patch Docker Engine API requests destined for dockerHost.
+func (d *ContainerTruststorePatcher) NewProxyServer(dockerHost string) (*goproxy.ProxyHttpServer, error) {
+	transport, err := httpx.NewBoundEndpointTransport(dockerHost)
+	if err != nil {
+		return nil, err
+	}
+	// Avoid HTTP/2, automatic gzip mutation, or proxy env vars when talking to the Docker daemon.
+	transport.Proxy = nil
+	transport.ForceAttemptHTTP2 = false
+	transport.DisableCompression = true
+	dockerClient := httpx.NewBoundEndpointClient(transport)
+
+	p := goproxy.NewProxyHttpServer()
+	p.Tr = transport.Transport
+	p.KeepAcceptEncoding = true
+	p.OnRequest().HandleConnect(goproxy.AlwaysReject)
+	p.OnRequest().DoFunc(func(r *http.Request, _ *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		if r.Context().Value(proxiedKey{}) == nil {
+			resp := goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusBadRequest, "")
+			resp.Header.Del("Content-Type")
+			resp.Header.Set("Content-Length", "0")
+			return r, resp
+		}
+		return r, nil
+	})
+
+	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(context.WithValue(r.Context(), proxiedKey{}, true))
+		r.URL = transport.ResolveURL(r.URL)
+		r.Host = r.URL.Host
+		p.ServeHTTP(w, r)
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/", forward)
+	handleDocker := func(method, pattern string, h http.Handler) {
+		mux.Handle(method+" "+pattern, h)
+		mux.Handle(method+" /{version}"+pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if apiVersionPattern.MatchString(r.PathValue("version")) {
+				h.ServeHTTP(w, r)
+				return
+			}
+			forward.ServeHTTP(w, r)
+		}))
+	}
+	handleDocker(http.MethodPost, "/containers/create", transformBody(d.transformCreate, forward))
+	for _, action := range []string{"start", "restart", "unpause"} {
+		handleDocker(http.MethodPost, "/containers/{id}/"+action, d.patchBeforeStart(dockerClient, forward))
+	}
+	handleDocker(http.MethodGet, "/containers/{id}/export", d.unpatchBeforeExport(dockerClient, forward))
+	handleDocker(http.MethodPost, "/commit", d.unpatchBeforeCommit(dockerClient, forward))
+
+	p.NonproxyHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("Proxying request: %s %s", r.Method, r.URL.RequestURI())
+		// Match Moby's gorilla/mux router, which routes on decoded URL.Path.
+		// https://github.com/moby/moby/blob/v28.5.2/api/server/server.go#L87
+		r.URL.RawPath = ""
+		mux.ServeHTTP(w, r)
+	})
+
+	return p, nil
+}
+
 // Proxy serves the Docker API while patching the container truststore.
 func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerHost string) {
-	transport, err := httpx.NewBoundEndpointTransport(dockerHost)
+	proxySrv, err := d.NewProxyServer(dockerHost)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if transport.Endpoint.Scheme == "https" {
-		// TODO: Support https endpoints once requests use http.Transport directly.
-		log.Fatalf("unsupported docker host scheme: %s", transport.Endpoint.Scheme)
-	}
-	// Avoid HTTP/2 or proxy env vars when talking to the Docker daemon.
-	transport.Proxy = nil
-	transport.ForceAttemptHTTP2 = false
-	dialAddr := net.JoinHostPort(transport.Endpoint.Hostname(), cmp.Or(transport.Endpoint.Port(), "80"))
-	proxyChan := make(chan net.Conn, 1)
-	udsChan := make(chan net.Conn, 1)
+	server := &http.Server{Handler: proxySrv}
 
 	network := "tcp"
 	address := srvAddr
@@ -559,16 +552,6 @@ func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerHost string) {
 			log.Fatal(err)
 		}
 	}
-	go func() {
-		for {
-			c, err := tl.Accept()
-			if err != nil {
-				log.Printf("Failed to establish connection: %s", err)
-				continue
-			}
-			proxyChan <- c
-		}
-	}()
 	if d.proxySocket != "" {
 		ul, err := net.Listen("unix", d.proxySocket)
 		if err != nil {
@@ -578,83 +561,111 @@ func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerHost string) {
 			log.Fatal(err)
 		}
 		go func() {
-			for {
-				c, err := ul.Accept()
-				if err != nil {
-					log.Printf("Failed to establish connection: %s", err)
-					continue
-				}
-				udsChan <- c
+			if err := server.Serve(ul); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatal(err)
 			}
 		}()
 	}
-	for {
-		var c net.Conn
-		select {
-		case c = <-proxyChan:
-		case c = <-udsChan:
-		}
-		s, err := transport.DialContext(context.Background(), "tcp", dialAddr)
-		if err != nil {
-			log.Printf("Failed to establish connection: %s", err)
-			continue
-		}
-		go d.proxyRequest(c, s, transport)
+	if err := server.Serve(tl); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
 	}
 }
 
-func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Conn, transport *httpx.BoundEndpointTransport) {
-	defer clientConn.Close()
-	defer serverConn.Close()
-	// Read request from client.
-	req, err := http.ReadRequest(bufio.NewReader(clientConn))
-	if err != nil {
-		log.Printf("Failed to read client request from %s: %s", clientConn.RemoteAddr(), err)
-		return
+func setRequestBody(r *http.Request, body []byte) {
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	r.Header.Del("Content-Length")
+	if len(body) == 0 {
+		r.Body = http.NoBody
+	} else {
+		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	log.Printf("Proxying request: %s %s", req.Method, req.URL.RequestURI())
-	// Reject non-canonical paths so ResolveURL cannot normalize an unmatched path into a matched route.
-	escaped := req.URL.EscapedPath()
-	clean := path.Clean("/" + escaped)
-	if strings.HasSuffix(escaped, "/") && clean != "/" {
-		clean += "/"
-	}
-	if escaped != clean {
-		clientConn.Write(httpBadRequestResponse)
-		return
-	}
-	serverClient := httpx.NewBoundEndpointClient(transport)
-	action, id := getActionType(req)
-	switch action {
-	case patchEnvVarsDuring:
-		body, err := io.ReadAll(req.Body)
+}
+
+func transformBody(fn func([]byte) ([]byte, error), next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			log.Fatalf("Failed to read body for request %s: %s", req.URL.Path, err)
+			log.Fatalf("Failed to read body for request %s: %s", r.URL.Path, err)
 		}
-		newBody, err := d.transformCreate(body)
+		newBody, err := fn(body)
 		if err != nil {
-			log.Fatalf("Failed to transform body for request %s: %s", req.URL.Path, err)
+			log.Fatalf("Failed to transform body for request %s: %s", r.URL.Path, err)
 		}
-		req.ContentLength = int64(len(newBody))
-		req.Body = io.NopCloser(bytes.NewReader(newBody))
-	case patchTruststoreBefore:
-		id, err = resolveContainerID(serverClient, id)
-		if err != nil {
-			log.Printf("Unable to resolve container ID: %s", err)
-			switch err.(type) {
-			case containerNotFoundError:
-				clientConn.Write(httpNotFoundResponse)
-			default:
-				clientConn.Write(httpInternalServerErrorResponse)
-			}
+		setRequestBody(r, newBody)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func resolveOrStatus(dockerClient *httpx.BoundEndpointClient, origID string) (string, int) {
+	id, err := resolveContainerID(dockerClient, origID)
+	if err == nil {
+		return id, 0
+	}
+	log.Printf("Unable to resolve container ID: %s", err)
+	var notFound containerNotFoundError
+	if errors.As(err, &notFound) {
+		return "", http.StatusNotFound
+	}
+	return "", http.StatusInternalServerError
+}
+
+func (d *ContainerTruststorePatcher) patchBeforeStart(dockerClient *httpx.BoundEndpointClient, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, status := resolveOrStatus(dockerClient, r.PathValue("id"))
+		if status != 0 {
+			w.WriteHeader(status)
 			return
 		}
-		d.applyContainerPatches(serverClient, id)
-	case unpatchTruststoreAndEnvVarsDuring:
-		body, err := io.ReadAll(req.Body)
-		if err != nil {
-			log.Fatalf("failed to read body for request %s: %v", req.URL.Path, err)
+		d.applyContainerPatches(dockerClient, id)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (d *ContainerTruststorePatcher) unpatchContainer(dockerClient *httpx.BoundEndpointClient, origID string) (string, func(), int) {
+	id, status := resolveOrStatus(dockerClient, origID)
+	if status != 0 {
+		return "", nil, status
+	}
+	dfs := dockerfs.Filesystem{Client: dockerClient, Container: id}
+	patchset := d.leasePatchSet(id)
+	if len(patchset.Patches) == 0 {
+		return id, patchset.Unlock, 0
+	}
+	// TODO: /pause the container here to ensure container operations don't see unpatched changes.
+	for _, p := range patchset.Patches {
+		if err := p.Revert(&dfs); err != nil {
+			// XXX: This is a really bad situation. If we can't revert the
+			// patches applied, it's better we crash and try to ensure the
+			// corrupted state doesn't go silently unreported.
+			log.Fatalf("Failed to revert patches for %s: %s", id, err)
 		}
+	}
+	return id, func() {
+		defer patchset.Unlock()
+		repatchContainer(&dfs, id, patchset)
+	}, 0
+}
+
+func (d *ContainerTruststorePatcher) unpatchBeforeExport(dockerClient *httpx.BoundEndpointClient, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, cleanup, status := d.unpatchContainer(dockerClient, r.PathValue("id"))
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		defer cleanup()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.BoundEndpointClient, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			log.Fatalf("failed to read body for request %s: %v", r.URL.Path, err)
+		}
+		origID := r.URL.Query().Get("container")
 		var otherVars []string
 		if d.javaTruststoreEnvVar {
 			otherVars = append(otherVars, javaTruststoreEnvVar)
@@ -668,147 +679,71 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 		if len(body) > 0 && !bytes.Equal(body, nullJSONBody) {
 			newBody, err = removeEnvVars(body, allVars)
 			if err != nil {
-				log.Fatalf("failed to remove env vars for request %s: %s", req.URL.Path, err)
+				log.Fatalf("failed to remove env vars for request %s: %s", r.URL.Path, err)
 			}
 		} else {
 			// With a null body, the docker daemon will access the container
 			// specifications internally. As such, we need to substitute this out for
 			// our own specification.
 			origBody := body
-			origID := id
-			resp, err := serverClient.Get("/containers/" + id + "/json")
+			resp, err := dockerClient.Get("/containers/" + origID + "/json")
 			if err != nil {
-				log.Fatalf("failed to fetch container spec for %s: %s", id, err)
+				log.Fatalf("failed to fetch container spec for %s: %s", origID, err)
 			}
-			body, err := io.ReadAll(resp.Body)
+			specBytes, err := io.ReadAll(resp.Body)
 			if err != nil {
 				log.Fatalf("failed to read body for request %s: %s", resp.Request.URL.Path, err)
 			}
 			resp.Body.Close()
 			cnt := make(map[string]any)
-			if err = json.Unmarshal(body, &cnt); err != nil {
-				log.Fatalf("bad container spec for %s: %s", id, string(body))
+			if err = json.Unmarshal(specBytes, &cnt); err != nil {
+				log.Fatalf("bad container spec for %s: %s", origID, string(specBytes))
 			}
 			cfg, err := json.Marshal(cnt["Config"])
 			if err != nil {
-				log.Fatalf("failed to marshal config for %s: %s\n%s", id, err, cnt["Config"])
+				log.Fatalf("failed to marshal config for %s: %s\n%s", origID, err, cnt["Config"])
 			}
 			newCfg, err := removeEnvVars(cfg, allVars)
 			if err != nil {
-				log.Fatalf("failed to remove env vars for request %s: %s", req.URL.Path, err)
+				log.Fatalf("failed to remove env vars for request %s: %s", r.URL.Path, err)
 			}
-			resp, err = serverClient.Post("/commit?container="+origID, "application/json", bytes.NewReader(newCfg))
+			resp, err = dockerClient.Post("/commit?container="+origID, "application/json", bytes.NewReader(newCfg))
 			if err != nil {
-				log.Fatalf("failed to commit container for %s: %s\n%s", id, err, string(newCfg))
+				log.Fatalf("failed to commit container for %s: %s\n%s", origID, err, string(newCfg))
 			}
 			img := struct {
 				ID string `json:"Id"`
 			}{}
-			d := json.NewDecoder(resp.Body)
-			if err := d.Decode(&img); err != nil {
-				log.Fatalf("failed to decode temporary container response for %s: %s", id, err)
+			if err := json.NewDecoder(resp.Body).Decode(&img); err != nil {
+				log.Fatalf("failed to decode temporary container response for %s: %s", origID, err)
 			}
 			resp.Body.Close()
-			resp, err = serverClient.Post("/containers/create", "application/json", bytes.NewReader(append([]byte(`{"Image": "`+img.ID+`",`), newCfg[1:]...)))
+			resp, err = dockerClient.Post("/containers/create", "application/json", bytes.NewReader(append([]byte(`{"Image": "`+img.ID+`",`), newCfg[1:]...)))
 			if err != nil {
-				log.Fatalf("failed to create temporary container for %s: %s", id, err)
+				log.Fatalf("failed to create temporary container for %s: %s", origID, err)
 			}
 			container := struct {
 				ID string `json:"Id"`
 			}{}
-			d = json.NewDecoder(resp.Body)
-			if err := d.Decode(&container); err != nil {
-				log.Fatalf("failed to decode temporary container response for %s: %s", id, err)
+			if err := json.NewDecoder(resp.Body).Decode(&container); err != nil {
+				log.Fatalf("failed to decode temporary container response for %s: %s", origID, err)
 			}
 			resp.Body.Close()
 			newID := container.ID
-			req.URL.RawQuery = strings.Replace(req.URL.RawQuery, "container="+origID, "container="+newID, -1)
+			u := *r.URL
+			u.RawQuery = strings.ReplaceAll(u.RawQuery, "container="+origID, "container="+newID)
+			r.URL = &u
 			newBody = origBody
 		}
 		if len(body) > 0 {
-			req.ContentLength = int64(len(newBody))
-			req.Body = io.NopCloser(bytes.NewReader(newBody))
+			setRequestBody(r, newBody)
 		}
-		fallthrough
-	case unpatchTruststoreDuring:
-		id, err = resolveContainerID(serverClient, id)
-		if err != nil {
-			log.Printf("Unable to resolve container ID: %s", err)
-			switch err.(type) {
-			case containerNotFoundError:
-				clientConn.Write(httpNotFoundResponse)
-			default:
-				clientConn.Write(httpInternalServerErrorResponse)
-			}
+		_, cleanup, status := d.unpatchContainer(dockerClient, origID)
+		if status != 0 {
+			w.WriteHeader(status)
 			return
 		}
-		dfs := dockerfs.Filesystem{Client: serverClient, Container: id}
-		patchset := d.leasePatchSet(id)
-		defer patchset.Unlock()
-		if len(patchset.Patches) == 0 {
-			break
-		}
-		// TODO: /pause the container here to ensure container operations don't see unpatched changes.
-		for _, p := range patchset.Patches {
-			if err := p.Revert(&dfs); err != nil {
-				// XXX: This is a really bad situation. If we can't revert the
-				// patches applied, it's better we crash and try to ensure the
-				// corrupted state doesn't go silently unreported.
-				log.Fatalf("Failed to revert patches for %s: %s", id, err)
-			}
-		}
-		// Re-apply the patches once the command completes.
-		defer repatchContainer(&dfs, id, patchset)
-	}
-	// Round-trip request to API server and complete request with client..
-	// TODO: Use HTTPClient once Upgrade works.
-	req.URL = transport.ResolveURL(req.URL)
-	req.Host = req.URL.Host
-	if err := req.Write(serverConn); err != nil {
-		log.Printf("Failed to write client request: %s", err)
-		clientConn.Write(httpInternalServerErrorResponse)
-		return
-	}
-	// Use a buffered reader so that any bytes the server sends immediately
-	// after the HTTP response (e.g. gRPC/HTTP2 frames after a 101 upgrade)
-	// are not lost when we switch to raw byte proxying.
-	serverBuf := bufio.NewReader(serverConn)
-	resp, err := http.ReadResponse(serverBuf, req)
-	if err != nil {
-		log.Printf("Failed to read server response: %s", err)
-		clientConn.Write(httpInternalServerErrorResponse)
-		return
-	}
-	// PERF: Ideally we'd support keep-alive but unconditional closure avoids
-	// needing to implement connection management and ensures the client doesn't
-	// try to reuse the connection that we're closing.
-	// TODO: Use http.Server to get connection management.
-	resp.Header.Set("Connection", "close")
-	if err := resp.Write(clientConn); err != nil {
-		log.Printf("Failed to write server response: %s", err)
-		return
-	}
-	if req.Header.Get("Upgrade") != "" && resp.StatusCode == http.StatusSwitchingProtocols {
-		log.Printf("Upgraded protocol to %s", req.Header.Get("Upgrade"))
-		// Transparently proxy bytes between client and server.
-		// Server dictates termination.
-		clientChunks := readChunks(clientConn)
-		serverChunks := readChunks(serverBuf)
-		for {
-			select {
-			case b := <-clientChunks:
-				if b == nil {
-					continue
-				}
-				serverConn.Write(b)
-			case b := <-serverChunks:
-				if b == nil {
-					goto term
-				}
-				clientConn.Write(b)
-			}
-		}
-	term:
-	}
-	log.Printf("Responding %d to request: %s %s", resp.StatusCode, req.Method, req.URL.RequestURI())
+		defer cleanup()
+		next.ServeHTTP(w, r)
+	})
 }
