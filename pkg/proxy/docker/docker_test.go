@@ -1327,6 +1327,195 @@ func TestRestartPatchedContainer(t *testing.T) {
 	}
 }
 
+func TestUnpatchCustomFilesAndBazelRCDuringExport(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+		BazelTruststore: true,
+		CustomFiles: map[string]CustomFile{
+			"/etc/custom.conf": {Content: []byte("extra"), Mode: AppendToExisting},
+		},
+	}))
+	l := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer l.Close()
+	osHeader, osTar := statAndOpen(t, "os-release", "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.16.0\n", "")
+	certHeader, certTar := statAndOpen(t, "cert.pem", "", "")
+	_, newCertTar := statAndOpen(t, "cert.pem", string(PEM), "")
+	bazelRCHeader, bazelRCTar := statAndOpen(t, "bazel.bazelrc", "", "")
+	_, newBazelRCTar := statAndOpen(t, "bazel.bazelrc", "startup --host_jvm_args=-Djavax.net.ssl.trustStore="+ProxyCertJKSPath, "")
+	customHeader, customTar := statAndOpen(t, "custom.conf", "orig\n", "")
+	_, newCustomTar := statAndOpen(t, "custom.conf", "orig\nextra", "")
+	wants := []httpCall{
+		// Start container.
+		{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+		{"/containers/def/archive?path=%2Fvar%2Fcache%2Fproxy.crt", http.Response{StatusCode: http.StatusNotFound}},
+		{"/containers/def/archive?path=%2Fvar%2Fcache", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc%2Fbazel.bazelrc", http.Response{StatusCode: http.StatusOK, Header: bazelRCHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fbazel.bazelrc", http.Response{StatusCode: http.StatusOK, Body: bazelRCTar}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Header: customHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: customTar}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fkaniko", http.Response{StatusCode: http.StatusNotFound}},
+		{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Header: osHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Body: osTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Header: certHeader}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: certTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
+		// Export container: reverts bazelrc, custom.conf, and cert.pem, exports, and re-applies all 3.
+		{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+		{"/containers/def/archive?path=%2Fetc%2Fbazel.bazelrc", http.Response{StatusCode: http.StatusOK, Body: newBazelRCTar}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: newCustomTar}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: newCertTar}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/abc/export", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
+	}
+	outcome := make(chan error, len(wants)+1)
+	go fakeHTTPCalls(l, wants, outcome)
+	proxy := httptest.NewServer(must(ctp.NewProxyServer("http://" + l.Addr().String())))
+	defer proxy.Close()
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/containers/abc/start"},
+		{http.MethodGet, "/containers/abc/export"},
+	} {
+		resp := must(proxy.Client().Do(must(http.NewRequest(tc.method, proxy.URL+tc.path, http.NoBody))))
+		_, _ = io.ReadAll(resp.Body)
+		must1(resp.Body.Close())
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: status = %d, want 200", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	for range wants {
+		must1(<-outcome)
+	}
+}
+
+func TestTruststoreSkipAndRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wants func(t *testing.T) []httpCall
+	}{
+		{
+			name: "MissingTruststore",
+			wants: func(t *testing.T) []httpCall {
+				customHeader, customTar := statAndOpen(t, "custom.conf", "orig\n", "")
+				_, newCustomTar := statAndOpen(t, "custom.conf", "orig\nextra", "")
+				debianHeader, debianTar := statAndOpen(t, "os-release", "ID=debian\n", "")
+				return []httpCall{
+					// Start: applies custom.conf, skips missing truststore without rolling back.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache%2Fproxy.crt", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Header: customHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: customTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fkaniko", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Header: debianHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Body: debianTar}},
+					{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcerts%2Fca-certificates.crt", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
+					// Export: custom.conf stayed tracked, so it is reverted and re-applied.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: newCustomTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/abc/export", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+				}
+			},
+		},
+		{
+			name: "UnsupportedDistro",
+			wants: func(t *testing.T) []httpCall {
+				customHeader, customTar := statAndOpen(t, "custom.conf", "orig\n", "")
+				_, newCustomTar := statAndOpen(t, "custom.conf", "orig\nextra", "")
+				unknownHeader, unknownTar := statAndOpen(t, "os-release", "ID=nixos\n", "")
+				return []httpCall{
+					// Start: applies custom.conf, skips unsupported distro without rolling back.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache%2Fproxy.crt", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Header: customHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: customTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fkaniko", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Header: unknownHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Body: unknownTar}},
+					{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
+					// Export: custom.conf stayed tracked, so it is reverted and re-applied.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: newCustomTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/abc/export", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+				}
+			},
+		},
+		{
+			name: "TruststoreError",
+			wants: func(t *testing.T) []httpCall {
+				customHeader, customTar := statAndOpen(t, "custom.conf", "orig\n", "")
+				_, newCustomTar := statAndOpen(t, "custom.conf", "orig\nextra", "")
+				alpineHeader, alpineTar := statAndOpen(t, "os-release", "ID=alpine\n", "")
+				return []httpCall{
+					// Start: truststore read returns 500, triggering rollback of custom.conf.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache%2Fproxy.crt", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fvar%2Fcache", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Header: customHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: customTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/def/archive?path=%2Fkaniko", http.Response{StatusCode: http.StatusNotFound}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Header: alpineHeader}},
+					{"/containers/def/archive?path=%2Fetc%2Fos-release", http.Response{StatusCode: http.StatusOK, Body: alpineTar}},
+					{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusInternalServerError}},
+					// Rollback reverts custom.conf and clears patchset.
+					{"/containers/def/archive?path=%2Fetc%2Fcustom.conf", http.Response{StatusCode: http.StatusOK, Body: newCustomTar}},
+					{"/containers/def/archive?path=%2Fetc", http.Response{StatusCode: http.StatusOK}},
+					{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
+					// Export: patchset is empty, so no archive calls happen.
+					{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
+					{"/containers/abc/export", http.Response{StatusCode: http.StatusOK}},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wants := tc.wants(t)
+			ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+				CustomFiles: map[string]CustomFile{
+					"/etc/custom.conf": {Content: []byte("extra"), Mode: AppendToExisting},
+				},
+			}))
+			l := must(net.Listen("tcp", "127.0.0.1:0"))
+			defer l.Close()
+			outcome := make(chan error, len(wants)+1)
+			go fakeHTTPCalls(l, wants, outcome)
+			proxy := httptest.NewServer(must(ctp.NewProxyServer("http://" + l.Addr().String())))
+			defer proxy.Close()
+
+			for _, req := range []struct{ method, path string }{
+				{http.MethodPost, "/containers/abc/start"},
+				{http.MethodGet, "/containers/abc/export"},
+			} {
+				resp := must(proxy.Client().Do(must(http.NewRequest(req.method, proxy.URL+req.path, http.NoBody))))
+				_, _ = io.ReadAll(resp.Body)
+				must1(resp.Body.Close())
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s %s: status = %d, want 200", req.method, req.path, resp.StatusCode)
+				}
+			}
+			for range wants {
+				must1(<-outcome)
+			}
+		})
+	}
+}
+
 func TestDockerRouting(t *testing.T) {
 	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
 		EnvVars: []string{"PROXY_TEST=1"},
