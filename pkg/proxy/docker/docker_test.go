@@ -1395,6 +1395,48 @@ func TestUnpatchCustomFilesAndBazelRCDuringExport(t *testing.T) {
 	}
 }
 
+func TestPatchExecEnvVars(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+		EnvVars:              []string{"CUSTOM_KEY=custom_val"},
+		TruststoreEnvVars:    []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE"},
+		JavaTruststoreEnvVar: true,
+		RecursiveProxy:       true,
+	}))
+	gotBody := make(chan []byte, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "/v1.41/containers/abc/exec" {
+			http.Error(w, "unexpected "+r.RequestURI, http.StatusNotFound)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		gotBody <- b
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"exec123"}`))
+	}))
+	defer backend.Close()
+	proxy := httptest.NewServer(must(ctp.NewProxyServer(backend.URL)))
+	defer proxy.Close()
+
+	body := `{"AttachStdout":true,"Cmd":["sh","-c","env"],"Env":["JAVA_TOOL_OPTIONS=-Xmx1g"]}`
+	resp := must(proxy.Client().Post(proxy.URL+"/v1.41/containers/abc/exec", "application/json", strings.NewReader(body)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", resp.StatusCode)
+	}
+	patched := <-gotBody
+	for _, want := range []string{
+		"CUSTOM_KEY=custom_val",
+		"SSL_CERT_FILE=" + ProxyCertPath,
+		"CURL_CA_BUNDLE=" + ProxyCertPath,
+		"JAVA_TOOL_OPTIONS=-Xmx1g -Djavax.net.ssl.trustStore=" + ProxyCertJKSPath,
+		"DOCKER_HOST=unix://" + proxySocketPath,
+	} {
+		if !bytes.Contains(patched, []byte(want)) {
+			t.Errorf("patched exec body missing %q: %s", want, patched)
+		}
+	}
+}
+
 func TestDockerRouting(t *testing.T) {
 	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
 		EnvVars: []string{"PROXY_TEST=1"},
