@@ -278,14 +278,7 @@ func (d *ContainerTruststorePatcher) leasePatchSet(container string) *patchSet {
 	return p
 }
 
-func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error) {
-	// Mount an anonymous volume over ProxyCertPath's parent directory so cert
-	// files written at start time stay out of container exports and commits,
-	// avoid collisions across proxy restarts, and are cleaned up on removal.
-	newBody, err := addAnonymousVolume(body, filepath.Dir(ProxyCertPath))
-	if err != nil {
-		return nil, errors.Wrap(err, "adding volume")
-	}
+func (d *ContainerTruststorePatcher) patchedEnvVars(spec []byte) ([]string, error) {
 	var vars []string
 	vars = append(vars, d.envVars...)
 	for _, v := range d.truststoreEnvVars {
@@ -294,25 +287,45 @@ func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error
 	if d.javaTruststoreEnvVar {
 		// NOTE: Since other user-provided values can be set in JAVA_TOOL_OPTIONS,
 		// we merge the proxy-specific arg into the existing value, if present.
-		val, err := getEnvVar(newBody, javaTruststoreEnvVar)
+		val, err := getEnvVar(spec, javaTruststoreEnvVar)
 		if err != nil && !errors.Is(err, iofs.ErrNotExist) {
-			return nil, errors.Wrap(err, "getting env var")
+			return nil, err
 		}
-		newVal := val
-		if val != "" {
-			newVal = trimQuotes(val) + " "
+		trustStoreFlag := "-Djavax.net.ssl.trustStore=" + ProxyCertJKSPath
+		newVal := trimQuotes(val)
+		if !strings.Contains(newVal, trustStoreFlag) {
+			if newVal != "" {
+				newVal += " "
+			}
+			newVal += trustStoreFlag
 		}
-		newVal += "-Djavax.net.ssl.trustStore=" + ProxyCertJKSPath
 		vars = append(vars, javaTruststoreEnvVar+"="+newVal)
 		log.Printf("Updated %s [old=%s, new=%s]", javaTruststoreEnvVar, val, newVal)
+	}
+	if d.proxySocket != "" {
+		vars = append(vars, dockerEnvVar+"=unix://"+proxySocketPath)
+	}
+	return vars, nil
+}
+
+func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error) {
+	// Mount an anonymous volume over ProxyCertPath's parent directory so cert
+	// files written at start time stay out of container exports and commits,
+	// avoid collisions across proxy restarts, and are cleaned up on removal.
+	newBody, err := addAnonymousVolume(body, filepath.Dir(ProxyCertPath))
+	if err != nil {
+		return nil, errors.Wrap(err, "adding volume")
 	}
 	if d.proxySocket != "" {
 		newBody, err = addBinding(newBody, d.proxySocket, proxySocketPath, "rw")
 		if err != nil {
 			return nil, errors.Wrap(err, "adding docker bindings")
 		}
-		vars = append(vars, dockerEnvVar+"=unix://"+proxySocketPath)
 		log.Printf("Bound %s to %s", d.proxySocket, proxySocketPath)
+	}
+	vars, err := d.patchedEnvVars(newBody)
+	if err != nil {
+		return nil, errors.Wrap(err, "getting env vars")
 	}
 	newBody, err = addEnvVars(newBody, vars)
 	if err != nil {
@@ -330,6 +343,14 @@ func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error
 		}
 	}
 	return newBody, nil
+}
+
+func (d *ContainerTruststorePatcher) transformExec(body []byte) ([]byte, error) {
+	vars, err := d.patchedEnvVars(body)
+	if err != nil {
+		return nil, errors.Wrap(err, "getting env vars")
+	}
+	return addEnvVars(body, vars)
 }
 
 func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.BasicClient, id string) {
@@ -534,6 +555,7 @@ func (d *ContainerTruststorePatcher) NewProxyServer(dockerHost string) (*goproxy
 		}))
 	}
 	handleDocker(http.MethodPost, "/containers/create", transformBody(d.transformCreate, forward))
+	handleDocker(http.MethodPost, "/containers/{id}/exec", transformBody(d.transformExec, forward))
 	for _, action := range []string{"start", "restart", "unpause"} {
 		handleDocker(http.MethodPost, "/containers/{id}/"+action, d.patchBeforeStart(dockerClient, forward))
 	}
