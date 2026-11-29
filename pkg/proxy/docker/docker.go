@@ -140,8 +140,6 @@ var apiVersionPattern = re.MustCompile(`^v[0-9.]+$`)
 
 type proxiedKey struct{}
 
-var nullJSONBody = []byte("null\n")
-
 type patch struct {
 	Before *dockerfs.File
 	After  *dockerfs.File
@@ -671,6 +669,12 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			log.Fatalf("failed to read body for request %s: %v", r.URL.Path, err)
 		}
 		origID := r.URL.Query().Get("container")
+		id, cleanup, status := d.unpatchContainer(dockerClient, origID)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		defer cleanup()
 		// Strip proxy-injected env vars from the commit config.
 		// NOTE: Omitting an env var on commit does not delete it because Docker copies
 		// any missing keys back from the container's config.
@@ -685,8 +689,17 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 		}
 		allVars = append(allVars, d.envVars...)
 		allVars = append(allVars, d.truststoreEnvVars...)
+		if len(allVars) == 0 {
+			if len(body) > 0 {
+				setRequestBody(r, body)
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		var newBody []byte
-		if len(body) > 0 && !bytes.Equal(body, nullJSONBody) {
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			newBody, err = removeEnvVars(body, allVars)
 			if err != nil {
 				log.Fatalf("failed to remove env vars for request %s: %s", r.URL.Path, err)
@@ -696,9 +709,9 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			// specifications internally. As such, we need to substitute this out for
 			// our own specification.
 			origBody := body
-			resp, err := dockerClient.Get("/containers/" + origID + "/json")
+			resp, err := dockerClient.Get("/containers/" + id + "/json")
 			if err != nil {
-				log.Fatalf("failed to fetch container spec for %s: %s", origID, err)
+				log.Fatalf("failed to fetch container spec for %s: %s", id, err)
 			}
 			specBytes, err := io.ReadAll(resp.Body)
 			if err != nil {
@@ -707,36 +720,45 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			resp.Body.Close()
 			cnt := make(map[string]any)
 			if err = json.Unmarshal(specBytes, &cnt); err != nil {
-				log.Fatalf("bad container spec for %s: %s", origID, string(specBytes))
+				log.Fatalf("bad container spec for %s: %s", id, string(specBytes))
 			}
 			cfg, err := json.Marshal(cnt["Config"])
 			if err != nil {
-				log.Fatalf("failed to marshal config for %s: %s\n%s", origID, err, cnt["Config"])
+				log.Fatalf("failed to marshal config for %s: %s\n%s", id, err, cnt["Config"])
 			}
 			newCfg, err := removeEnvVars(cfg, allVars)
 			if err != nil {
 				log.Fatalf("failed to remove env vars for request %s: %s", r.URL.Path, err)
 			}
-			resp, err = dockerClient.Post("/commit?container="+origID, "application/json", bytes.NewReader(newCfg))
+			resp, err = dockerClient.Post("/commit?container="+id, "application/json", bytes.NewReader(newCfg))
 			if err != nil {
-				log.Fatalf("failed to commit container for %s: %s\n%s", origID, err, string(newCfg))
+				log.Fatalf("failed to commit container for %s: %s\n%s", id, err, string(newCfg))
 			}
 			img := struct {
 				ID string `json:"Id"`
 			}{}
 			if err := json.NewDecoder(resp.Body).Decode(&img); err != nil {
-				log.Fatalf("failed to decode temporary container response for %s: %s", origID, err)
+				log.Fatalf("failed to decode temporary image response for %s: %s", id, err)
 			}
 			resp.Body.Close()
-			resp, err = dockerClient.Post("/containers/create", "application/json", bytes.NewReader(append([]byte(`{"Image": "`+img.ID+`",`), newCfg[1:]...)))
+			createCfg := make(map[string]any)
+			if err := json.Unmarshal(newCfg, &createCfg); err != nil {
+				log.Fatalf("failed to unmarshal temporary container spec for %s: %s", id, err)
+			}
+			createCfg["Image"] = img.ID
+			createBody, err := json.Marshal(createCfg)
 			if err != nil {
-				log.Fatalf("failed to create temporary container for %s: %s", origID, err)
+				log.Fatalf("failed to marshal temporary container spec for %s: %s", id, err)
+			}
+			resp, err = dockerClient.Post("/containers/create", "application/json", bytes.NewReader(createBody))
+			if err != nil {
+				log.Fatalf("failed to create temporary container for %s: %s", id, err)
 			}
 			container := struct {
 				ID string `json:"Id"`
 			}{}
 			if err := json.NewDecoder(resp.Body).Decode(&container); err != nil {
-				log.Fatalf("failed to decode temporary container response for %s: %s", origID, err)
+				log.Fatalf("failed to decode temporary container response for %s: %s", id, err)
 			}
 			resp.Body.Close()
 			newID := container.ID
@@ -748,12 +770,6 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 		if len(body) > 0 {
 			setRequestBody(r, newBody)
 		}
-		_, cleanup, status := d.unpatchContainer(dockerClient, origID)
-		if status != 0 {
-			w.WriteHeader(status)
-			return
-		}
-		defer cleanup()
 		next.ServeHTTP(w, r)
 	})
 }
