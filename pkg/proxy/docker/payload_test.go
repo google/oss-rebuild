@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -220,12 +221,16 @@ func TestRemoveEnvVars(t *testing.T) {
 		{[]byte(`{"Env":["FOO=foo"]}`), []string{"FOO=bar"}, []byte(`{"Env":["FOO=foo"]}`)},
 		{[]byte(`{"Env":["FOO=old","FOO=new"]}`), []string{"FOO=old"}, []byte(`{"Env":["FOO=new"]}`)},
 	} {
+		origVars := slices.Clone(tc.Vars)
 		got, err := removeEnvVars(tc.Body, tc.Vars)
 		if err != nil {
 			t.Fatalf("removeEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, err, tc.Want)
 		}
 		if bytes.Compare(tc.Want, got) != 0 {
 			t.Fatalf("removeEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, got, tc.Want)
+		}
+		if !slices.Equal(tc.Vars, origVars) {
+			t.Fatalf("removeEnvVars mutated varNames: got=%v, want=%v", tc.Vars, origVars)
 		}
 	}
 }

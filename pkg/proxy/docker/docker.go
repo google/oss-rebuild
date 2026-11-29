@@ -671,15 +671,20 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			log.Fatalf("failed to read body for request %s: %v", r.URL.Path, err)
 		}
 		origID := r.URL.Query().Get("container")
-		var otherVars []string
+		// Strip proxy-injected env vars from the commit config.
+		// NOTE: Omitting an env var on commit does not delete it because Docker copies
+		// any missing keys back from the container's config.
+		// See https://github.com/moby/moby/blob/v28.5.2/daemon/commit.go#L39-L61.
+		// TODO: Rewrite the committed image config to remove proxy-only env vars.
+		var allVars []string
 		if d.javaTruststoreEnvVar {
-			otherVars = append(otherVars, javaTruststoreEnvVar)
+			allVars = append(allVars, javaTruststoreEnvVar)
 		}
 		if d.proxySocket != "" {
-			otherVars = append(otherVars, dockerEnvVar)
+			allVars = append(allVars, dockerEnvVar)
 		}
-		allVars := append(otherVars, d.envVars...)
-		allVars = append(otherVars, d.truststoreEnvVars...)
+		allVars = append(allVars, d.envVars...)
+		allVars = append(allVars, d.truststoreEnvVars...)
 		var newBody []byte
 		if len(body) > 0 && !bytes.Equal(body, nullJSONBody) {
 			newBody, err = removeEnvVars(body, allVars)
