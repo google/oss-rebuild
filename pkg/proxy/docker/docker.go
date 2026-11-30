@@ -39,6 +39,7 @@ import (
 	"os"
 	"path/filepath"
 	re "regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +109,7 @@ func truststoreCertPatch(fs dockerfs.Filesystem, cert []byte) (*patch, error) {
 		return nil, errors.Wrap(err, "locating truststore")
 	}
 	old := *truststore
-	truststore.Contents = append(truststore.Contents[:], cert...)
+	truststore.Contents = slices.Concat(old.Contents, cert)
 	return newPatch(&old, truststore)
 }
 
