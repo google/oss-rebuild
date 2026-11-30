@@ -340,6 +340,17 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 		return
 	}
 	dfs := dockerfs.Filesystem{Client: dockerClient, Container: id}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for i := len(patchset.Patches) - 1; i >= 0; i-- {
+				if err := patchset.Patches[i].Revert(&dfs); err != nil {
+					log.Printf("Reverting partial patch for %s: %v", id, err)
+				}
+			}
+			patchset.Patches = nil
+		}
+	}()
 	certBytes := cert.ToPEM(&d.cert)
 	// NOTE: This doesn't need to be cleaned up due to the enclosing volume
 	// binding made at creation time.
@@ -432,6 +443,7 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 		return
 	}
 	patchset.Patches = append(patchset.Patches, *truststorePatch)
+	succeeded = true
 }
 
 func repatchContainer(dfs *dockerfs.Filesystem, id string, patchset *patchSet) {
