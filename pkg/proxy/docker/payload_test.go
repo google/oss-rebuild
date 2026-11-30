@@ -36,6 +36,28 @@ func TestAddBinding(t *testing.T) {
 	}
 }
 
+func TestAddAnonymousVolume(t *testing.T) {
+	for _, tc := range []struct {
+		Body   string
+		Target string
+		Want   string
+	}{
+		{`{}`, "/var/cache", `{"HostConfig":{"Mounts":[{"Target":"/var/cache","Type":"volume"}]}}`},
+		{`{"HostConfig":null}`, "/var/cache", `{"HostConfig":{"Mounts":[{"Target":"/var/cache","Type":"volume"}]}}`},
+		{`{"HostConfig":{}}`, "/var/cache", `{"HostConfig":{"Mounts":[{"Target":"/var/cache","Type":"volume"}]}}`},
+		{`{"HostConfig":{"Mounts":[]}}`, "/var/cache", `{"HostConfig":{"Mounts":[{"Target":"/var/cache","Type":"volume"}]}}`},
+		{`{"HostConfig":{"Mounts":[{"Target":"/data","Type":"bind"}]}}`, "/var/cache", `{"HostConfig":{"Mounts":[{"Target":"/data","Type":"bind"},{"Target":"/var/cache","Type":"volume"}]}}`},
+	} {
+		got, err := addAnonymousVolume([]byte(tc.Body), tc.Target)
+		if err != nil {
+			t.Fatalf("addAnonymousVolume(%s, %q): got=%v, want=%s", tc.Body, tc.Target, err, tc.Want)
+		}
+		if string(got) != tc.Want {
+			t.Fatalf("addAnonymousVolume(%s, %q): got=%s, want=%s", tc.Body, tc.Target, got, tc.Want)
+		}
+	}
+}
+
 func TestGetNetwork(t *testing.T) {
 	testCases := []struct {
 		name         string

@@ -55,6 +55,33 @@ func addBinding(imageSpec []byte, from, to, mode string) (newSpec []byte, err er
 	return newSpec, nil
 }
 
+func addAnonymousVolume(imageSpec []byte, target string) (newSpec []byte, err error) {
+	img := make(map[string]any)
+	if err = json.Unmarshal(imageSpec, &img); err != nil {
+		return nil, errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
+	}
+	hostConfig, err := ensureHostConfig(img, imageSpec)
+	if err != nil {
+		return nil, err
+	}
+	mount := map[string]any{"Type": "volume", "Target": target}
+	mountsObj, ok := hostConfig["Mounts"]
+	if !ok || mountsObj == nil {
+		hostConfig["Mounts"] = []any{mount}
+	} else {
+		mounts, ok := mountsObj.([]any)
+		if !ok {
+			return nil, errors.Errorf("unexpected type of HostConfig.Mounts\nBody: %s", string(imageSpec))
+		}
+		hostConfig["Mounts"] = append(mounts, mount)
+	}
+	newSpec, err = json.Marshal(img)
+	if err != nil {
+		return nil, errors.Errorf("failed to re-marshal json: %s\nStruct: %s", err, img)
+	}
+	return newSpec, nil
+}
+
 func getNetwork(imageSpec []byte) (network string, err error) {
 	img := make(map[string]any)
 	if err = json.Unmarshal(imageSpec, &img); err != nil {

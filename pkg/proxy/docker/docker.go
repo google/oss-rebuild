@@ -41,7 +41,6 @@ import (
 	re "regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/elazarl/goproxy"
@@ -222,7 +221,6 @@ type ContainerTruststorePatcher struct {
 	proxySocket          string
 	patchMap             map[string]*patchSet
 	m                    sync.Mutex
-	created              atomic.Uint32
 }
 
 // ContainerTruststorePatcherOpts defines the optional parameters for creating a ContainerTruststorePatcher.
@@ -280,14 +278,10 @@ func (d *ContainerTruststorePatcher) leasePatchSet(container string) *patchSet {
 }
 
 func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error) {
-	newBody := body
-	// NOTE: This binding overlaps with the cert file we write at start time.
-	// Due to Docker's fs layering behavior, this allows us to ensure export
-	// and commit operations on the container won't pick up any new files or
-	// directories written to the dir during its execution.
-	volName := fmt.Sprintf("proxy-vol%d", d.created.Add(1))
-	var err error
-	newBody, err = addBinding(newBody, volName, filepath.Dir(ProxyCertPath), "rw")
+	// Mount an anonymous volume over ProxyCertPath's parent directory so cert
+	// files written at start time stay out of container exports and commits,
+	// avoid collisions across proxy restarts, and are cleaned up on removal.
+	newBody, err := addAnonymousVolume(body, filepath.Dir(ProxyCertPath))
 	if err != nil {
 		return nil, errors.Wrap(err, "adding volume")
 	}
