@@ -747,7 +747,7 @@ func TestUnpatchDuringCommitWithEnvVars(t *testing.T) {
 		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: certTar}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
 		{"/containers/abc/start", http.Response{StatusCode: http.StatusOK}},
-		// Commit container: revert truststore before temp commit, then repatch.
+		// Commit container: revert truststore before temp commit, clean up temp resources, then repatch.
 		{"/containers/abc/json", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "def"}`))}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl%2Fcert.pem", http.Response{StatusCode: http.StatusOK, Body: newCertTar}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
@@ -755,6 +755,8 @@ func TestUnpatchDuringCommitWithEnvVars(t *testing.T) {
 		{"/commit?container=def", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "sha256:tempimg"}`))}},
 		{"/containers/create", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "tempcnt"}`))}},
 		{"/commit?container=tempcnt", http.Response{StatusCode: http.StatusOK, Body: asBody([]byte(`{"Id": "sha256:final"}`))}},
+		{"/containers/tempcnt", http.Response{StatusCode: http.StatusNoContent}},
+		{"/images/sha256:tempimg", http.Response{StatusCode: http.StatusOK}},
 		{"/containers/def/archive?path=%2Fetc%2Fssl", http.Response{StatusCode: http.StatusOK}},
 	}
 	outcome := make(chan error, len(wants)+1)
