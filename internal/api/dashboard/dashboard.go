@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strings"
@@ -171,7 +172,21 @@ func init() {
 
 //go:generate go run fonts/fetch_fonts.go
 
-var packagePathEncoding = rebuild.FilesystemTargetEncoding
+// urlPathEncoding wraps FilesystemTargetEncoding with URL path escaping.
+// Ecosystems without a filesystem encoder (such as scoped npm packages) keep a
+// raw '/' in FilesystemTargetEncoding, which would otherwise split ServeMux
+// route segments. ServeMux unescapes PathValue before decoding on the server.
+type urlPathEncoding struct{}
+
+func (urlPathEncoding) Encode(t rebuild.Target) rebuild.EncodedTarget {
+	et := rebuild.FilesystemTargetEncoding.Encode(t)
+	et.Package = url.PathEscape(et.Package)
+	et.Version = url.PathEscape(et.Version)
+	et.Artifact = url.PathEscape(et.Artifact)
+	return et
+}
+
+var packagePathEncoding urlPathEncoding
 
 type Deps struct {
 	Rundex        rundex.Reader

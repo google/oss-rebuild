@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/oss-rebuild/internal/rundex"
 	"github.com/google/oss-rebuild/pkg/rebuild/meta"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
@@ -491,5 +492,114 @@ func TestSimplifyViewMessages(t *testing.T) {
 	})
 	if guSess.Summary != gaveUp {
 		t.Errorf("GAVE_UP SessionView.Summary = %q, want %q", guSess.Summary, gaveUp)
+	}
+}
+
+func TestURLPathEncoding(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  rebuild.Target
+		wantPkg string
+	}{
+		{
+			name:    "NPMScoped",
+			target:  rebuild.Target{Ecosystem: rebuild.NPM, Package: "@scope/pkg", Version: "1.0.0", Artifact: "pkg-1.0.0.tgz"},
+			wantPkg: "@scope%2Fpkg",
+		},
+		{
+			name:    "NPMUnscoped",
+			target:  rebuild.Target{Ecosystem: rebuild.NPM, Package: "pkg", Version: "1.0.0", Artifact: "pkg-1.0.0.tgz"},
+			wantPkg: "pkg",
+		},
+		{
+			name:    "DebianSectioned",
+			target:  rebuild.Target{Ecosystem: rebuild.Debian, Package: "main/pkg", Version: "1.0-1", Artifact: "pkg_1.0-1_amd64.deb"},
+			wantPkg: "main~pkg",
+		},
+		{
+			name:    "MavenCoordinates",
+			target:  rebuild.Target{Ecosystem: rebuild.Maven, Package: "org.example:pkg", Version: "1.0.0", Artifact: "pkg-1.0.0.jar"},
+			wantPkg: "org.example~pkg",
+		},
+		{
+			name:    "OCIRepository",
+			target:  rebuild.Target{Ecosystem: rebuild.OCI, Package: "docker.io/ns/img", Version: "v1", Artifact: "image.tar"},
+			wantPkg: "docker.io%21ns%21img",
+		},
+		{
+			name:    "PyPIPlain",
+			target:  rebuild.Target{Ecosystem: rebuild.PyPI, Package: "pkg", Version: "1.0.0", Artifact: "pkg-1.0.0-py3-none-any.whl"},
+			wantPkg: "pkg",
+		},
+	}
+	var gotTarget rebuild.Target
+	mux := http.NewServeMux()
+	mux.HandleFunc("/attempt/{ecosystem}/{package}/{version}/{artifact}/{runid}", func(w http.ResponseWriter, r *http.Request) {
+		gotTarget = rebuild.FilesystemTargetEncoding.New(
+			rebuild.Ecosystem(r.PathValue("ecosystem")),
+			r.PathValue("package"),
+			r.PathValue("version"),
+			r.PathValue("artifact"),
+		).Decode()
+		w.WriteHeader(http.StatusOK)
+	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			et := packagePathEncoding.Encode(tc.target)
+			if diff := cmp.Diff(tc.wantPkg, et.Package); diff != "" {
+				t.Errorf("Encode Package mismatch (-want +got):\n%s", diff)
+			}
+			v := NewRebuildView(rundex.Rebuild{RebuildAttempt: schema.RebuildAttempt{
+				Ecosystem: string(tc.target.Ecosystem),
+				Package:   tc.target.Package,
+				Version:   tc.target.Version,
+				Artifact:  tc.target.Artifact,
+				RunID:     "run1",
+			}})
+			gotTarget = rebuild.Target{}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, v.Href(), nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s: status = %d, want %d", v.Href(), rec.Code, http.StatusOK)
+			}
+			if diff := cmp.Diff(tc.target, gotTarget); diff != "" {
+				t.Errorf("routed Target mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestScopedPackageLinks(t *testing.T) {
+	deps := &Deps{
+		Rundex: &fakeReader{recent: []rundex.Rebuild{
+			{RebuildAttempt: schema.RebuildAttempt{
+				Ecosystem: "npm",
+				Package:   "@scope/pkg",
+				Version:   "1.0.0",
+				Artifact:  "pkg-1.0.0.tgz",
+				RunID:     "run1",
+				Status:    schema.RebuildStatusSuccess,
+				Success:   true,
+			}},
+		}},
+		Registry: unreachableRegistry(),
+	}
+	got, err := Package(context.Background(), PackageRequest{Ecosystem: "npm", Package: "@scope/pkg"}, deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	if err := PackageTmpl.Execute(&buf, got); err != nil {
+		t.Fatalf("rendering package template: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`<h1>@scope/pkg</h1>`,
+		`href="/package/npm/@scope%2Fpkg/version/1.0.0"`,
+		`href="/attempt/npm/@scope%2Fpkg/1.0.0/pkg-1.0.0.tgz/run1"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered output missing %q:\n%s", want, out)
+		}
 	}
 }
