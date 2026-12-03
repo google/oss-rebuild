@@ -691,6 +691,32 @@ func (d *ContainerTruststorePatcher) unpatchContainer(dockerClient *httpx.BoundE
 	}, 0
 }
 
+// deferredEOFWriter ensures clients don't observe EOF before the handler body and cleanup complete.
+// Omitting Content-Length requires net/http to delay framing until handler exit.
+type deferredEOFWriter struct {
+	w           http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *deferredEOFWriter) Header() http.Header { return w.w.Header() }
+
+func (w *deferredEOFWriter) WriteHeader(code int) {
+	if !w.wroteHeader && (code < 100 || code >= 200 || code == http.StatusSwitchingProtocols) {
+		w.wroteHeader = true
+		w.w.Header().Del("Content-Length")
+	}
+	w.w.WriteHeader(code)
+}
+
+func (w *deferredEOFWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.w.Write(p)
+}
+
+func (w *deferredEOFWriter) Unwrap() http.ResponseWriter { return w.w }
+
 func (d *ContainerTruststorePatcher) unpatchBeforeExport(dockerClient *httpx.BoundEndpointClient, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, cleanup, status := d.unpatchContainer(dockerClient, r.PathValue("id"))
@@ -699,7 +725,7 @@ func (d *ContainerTruststorePatcher) unpatchBeforeExport(dockerClient *httpx.Bou
 			return
 		}
 		defer cleanup()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(&deferredEOFWriter{w: w}, r)
 	})
 }
 
@@ -734,7 +760,7 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			if len(body) > 0 {
 				setRequestBody(r, body)
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(&deferredEOFWriter{w: w}, r)
 			return
 		}
 
@@ -823,6 +849,6 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 		if len(body) > 0 {
 			setRequestBody(r, newBody)
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(&deferredEOFWriter{w: w}, r)
 	})
 }

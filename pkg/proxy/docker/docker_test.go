@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/oss-rebuild/internal/httpx"
+	"github.com/google/oss-rebuild/internal/proxy/dockerfs"
 )
 
 var PEM = []byte(`-----BEGIN CERTIFICATE-----
@@ -1580,5 +1582,186 @@ func TestRejectProxyFormAndConnectRequests(t *testing.T) {
 	}
 	if backendCalled.Load() {
 		t.Fatal("backend should not have been contacted")
+	}
+}
+
+func TestDeferredEOFWriter(t *testing.T) {
+	largeBody := bytes.Repeat([]byte("0123456789abcdef"), 2048) // 32 KiB, exceeds net/http's 2 KiB buffer
+	for _, tc := range []struct {
+		name              string
+		status            int
+		body              []byte
+		chunked           bool
+		wantContentLength int64
+	}{
+		{name: "Empty", status: http.StatusOK, wantContentLength: 0},
+		{name: "SmallFixedLength", status: http.StatusOK, body: []byte("export-stream"), wantContentLength: 13},
+		{name: "LargeFixedLength", status: http.StatusOK, body: largeBody, wantContentLength: -1},
+		{name: "NoContent204", status: http.StatusNoContent, wantContentLength: 0},
+		{name: "ChunkedStreaming", status: http.StatusOK, body: []byte("chunk-one-chunk-two"), chunked: true, wantContentLength: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanupEntered, releaseCleanup, releaseBody := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var cleanupDone atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { close(cleanupEntered); <-releaseCleanup; cleanupDone.Store(true) }()
+				dw := &deferredEOFWriter{w: w}
+				if !tc.chunked && tc.status != http.StatusNoContent {
+					dw.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				}
+				dw.WriteHeader(tc.status)
+				if tc.chunked {
+					_ = http.NewResponseController(dw).Flush()
+					<-releaseBody
+					_, _ = dw.Write(tc.body[:9])
+					_ = http.NewResponseController(dw).Flush()
+					_, _ = dw.Write(tc.body[9:])
+				} else if len(tc.body) > 0 {
+					_, _ = dw.Write(tc.body)
+				}
+			}))
+			defer srv.Close()
+
+			type result struct {
+				status     int
+				cl         int64
+				body       []byte
+				sawCleanup bool
+				err        error
+			}
+			resCh := make(chan result, 1)
+			drain := func(resp *http.Response, prefix []byte) {
+				rest, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				resCh <- result{resp.StatusCode, resp.ContentLength, append(prefix, rest...), cleanupDone.Load(), err}
+			}
+			switch {
+			case tc.chunked:
+				resp := must(srv.Client().Get(srv.URL))
+				close(releaseBody)
+				go drain(resp, nil)
+			case len(tc.body) > 2048:
+				resp := must(srv.Client().Get(srv.URL))
+				prefix := make([]byte, 4096)
+				orFail(t, func() error { _, err := io.ReadFull(resp.Body, prefix); return err }())
+				go drain(resp, prefix)
+			default:
+				go func() {
+					resp, err := srv.Client().Get(srv.URL)
+					if err != nil {
+						resCh <- result{err: err}
+						return
+					}
+					drain(resp, nil)
+				}()
+			}
+
+			<-cleanupEntered
+			select {
+			case res := <-resCh:
+				t.Fatalf("EOF arrived before cleanup finished (status=%d len=%d)", res.status, len(res.body))
+			default:
+			}
+			close(releaseCleanup)
+			res := <-resCh
+			orFail(t, res.err)
+			if !res.sawCleanup {
+				t.Fatal("EOF arrived before cleanup completed")
+			}
+			if res.status != tc.status || res.cl != tc.wantContentLength || !bytes.Equal(res.body, tc.body) {
+				t.Fatalf("got status=%d cl=%d len=%d, want status=%d cl=%d len=%d", res.status, res.cl, len(res.body), tc.status, tc.wantContentLength, len(tc.body))
+			}
+		})
+	}
+}
+
+func TestSnapshotWaitsForRepatchBeforeEOF(t *testing.T) {
+	largeExport := bytes.Repeat([]byte("tar-data"), 4096)
+	commitResp := []byte(`{"Id":"sha256:final"}`)
+	patchedCertTar := asTar(t, "cert.pem", string(PEM), "")
+
+	for _, tc := range []struct {
+		name, method, path string
+		body               []byte
+		wantCL             int64
+	}{
+		{"Export", http.MethodGet, "/containers/abc/export", largeExport, -1},
+		{"Commit", http.MethodPost, "/commit?container=abc", commitResp, int64(len(commitResp))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+			hdr := tar.Header{Name: "cert.pem", Mode: 0o644}
+			p := must(newPatch(
+				&dockerfs.File{Path: "/etc/ssl/cert.pem", Metadata: hdr},
+				&dockerfs.File{Path: "/etc/ssl/cert.pem", Metadata: hdr, Contents: PEM},
+			))
+			ctp.patchMap["def"] = &patchSet{Mutex: new(sync.Mutex), Patches: []patch{*p}}
+
+			var snapshotted, repatched atomic.Bool
+			repatchStarted, releaseRepatch := make(chan struct{}), make(chan struct{})
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/containers/abc/json":
+					_, _ = w.Write([]byte(`{"Id":"def"}`))
+				case "/containers/def/archive":
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(patchedCertTar)
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					if snapshotted.Load() {
+						close(repatchStarted)
+						<-releaseRepatch
+						repatched.Store(true)
+					}
+				case "/containers/abc/export", "/commit":
+					_, _ = io.Copy(io.Discard, r.Body)
+					snapshotted.Store(true)
+					w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+					_, _ = w.Write(tc.body)
+				default:
+					http.Error(w, "unexpected "+r.Method+" "+r.RequestURI, http.StatusInternalServerError)
+				}
+			}))
+			defer backend.Close()
+
+			proxySrv := httptest.NewServer(must(ctp.NewProxyServer(backend.URL)))
+			defer proxySrv.Close()
+
+			type result struct {
+				status     int
+				cl         int64
+				body       []byte
+				sawRepatch bool
+				err        error
+			}
+			resCh := make(chan result, 1)
+			go func() {
+				resp, err := proxySrv.Client().Do(must(http.NewRequest(tc.method, proxySrv.URL+tc.path, http.NoBody)))
+				if err != nil {
+					resCh <- result{err: err}
+					return
+				}
+				b, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				resCh <- result{resp.StatusCode, resp.ContentLength, b, repatched.Load(), err}
+			}()
+
+			<-repatchStarted
+			select {
+			case res := <-resCh:
+				t.Fatalf("EOF arrived before repatch finished (status=%d len=%d)", res.status, len(res.body))
+			default:
+			}
+			close(releaseRepatch)
+			res := <-resCh
+			orFail(t, res.err)
+			if !res.sawRepatch {
+				t.Fatal("EOF arrived before repatch completed")
+			}
+			if res.status != http.StatusOK || res.cl != tc.wantCL || !bytes.Equal(res.body, tc.body) {
+				t.Fatalf("got status=%d cl=%d len=%d, want status=200 cl=%d len=%d", res.status, res.cl, len(res.body), tc.wantCL, len(tc.body))
+			}
+		})
 	}
 }
