@@ -8,6 +8,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -44,6 +45,43 @@ func TestLoadSnapshotFrame(t *testing.T) {
 	}
 	if !strings.HasPrefix(f.Sections[homeSection].Spark, "M0.0 ") || f.Sections[coverageSection].Bars != true {
 		t.Errorf("sparks = %q, %q", f.Sections[homeSection].Spark, f.Sections[coverageSection].Spark)
+	}
+}
+
+func TestWindowSteps(t *testing.T) {
+	day := func(y int, m time.Month, d int) int64 {
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix()
+	}
+	end := time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		steps [][2]int64
+		days  int
+		want  []int64
+	}{
+		{
+			name: "Empty",
+			days: 5,
+		},
+		{
+			name:  "ShorterThanWindow",
+			steps: [][2]int64{{day(2026, 9, 8), 2}, {day(2026, 9, 10), 5}},
+			days:  30,
+			want:  []int64{2, 2, 5},
+		},
+		{
+			name:  "CarryForwardAcrossFloor",
+			steps: [][2]int64{{day(2025, 1, 1), 10}, {day(2026, 9, 6), 25}, {day(2026, 9, 9), 40}},
+			days:  4,
+			want:  []int64{25, 25, 40, 40},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, windowSteps(tc.steps, end, tc.days)); diff != "" {
+				t.Errorf("windowSteps mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

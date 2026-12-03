@@ -103,16 +103,10 @@ func loadSnapshotFrame(a Analytics) (Frame, error) {
 	if err != nil {
 		return f, err
 	}
-	counts := func(steps [][2]int64) []int64 {
-		ys := make([]int64, len(steps))
-		for i, s := range steps {
-			ys[i] = s[1]
-		}
-		return ys
-	}
+	endDay := a.Freshness().UTC().Truncate(24 * time.Hour)
 	total := r.Total()
-	f.Sections[homeSection].Figure, f.Sections[homeSection].Unit, f.Sections[homeSection].Spark = groupDigits(total.Versions), "versions", sparkLine(counts(r.Versions))
-	f.Sections[packagesSection].Figure, f.Sections[packagesSection].Unit, f.Sections[packagesSection].Spark = groupDigits(total.Packages), "packages", sparkLine(counts(r.Packages))
+	f.Sections[homeSection].Figure, f.Sections[homeSection].Unit, f.Sections[homeSection].Spark = groupDigits(total.Versions), "versions", sparkLine(windowSteps(r.Versions, endDay, analyticsWindowDays))
+	f.Sections[packagesSection].Figure, f.Sections[packagesSection].Unit, f.Sections[packagesSection].Spark = groupDigits(total.Packages), "packages", sparkLine(windowSteps(r.Packages, endDay, analyticsWindowDays))
 	if top := r.Top(); top.Packages > 0 {
 		var shares []float64
 		for _, e := range r.Ecos {
@@ -123,25 +117,61 @@ func loadSnapshotFrame(a Analytics) (Frame, error) {
 		f.Sections[coverageSection].Figure = fmt.Sprintf("%.1f%%", top.Share())
 		f.Sections[coverageSection].Unit, f.Sections[coverageSection].Spark, f.Sections[coverageSection].Bars = "top 1k", sparkBars(shares, 100), true
 	}
-	fresh := a.Freshness().UTC()
-	today := fresh.Format(time.DateOnly)
+	today := endDay.Format(time.DateOnly)
 	var builds int64
-	var days []int64
+	byDay := map[string]int64{}
+	var firstDay string
 	err = forEachRow(a, `
 		SELECT day, sum(attempts) FROM ecosystem_daily
-		WHERE day >= '`+fresh.AddDate(0, 0, -13).Format(time.DateOnly)+`' GROUP BY 1 ORDER BY 1`,
+		WHERE day >= '`+endDay.AddDate(0, 0, -(analyticsWindowDays-1)).Format(time.DateOnly)+`' GROUP BY 1 ORDER BY 1`,
 		func(stmt *sqlite3.Stmt) error {
-			days = append(days, stmt.ColumnInt64(1))
-			if stmt.ColumnText(0) == today {
-				builds = stmt.ColumnInt64(1)
+			day, n := stmt.ColumnText(0), stmt.ColumnInt64(1)
+			if firstDay == "" {
+				firstDay = day
+			}
+			byDay[day] = n
+			if day == today {
+				builds = n
 			}
 			return nil
 		})
 	if err != nil {
 		return f, errors.Wrap(err, "querying daily builds")
 	}
+	var days []int64
+	if start, err := time.Parse(time.DateOnly, firstDay); err == nil {
+		for d := start; !d.After(endDay); d = d.AddDate(0, 0, 1) {
+			days = append(days, byDay[d.Format(time.DateOnly)])
+		}
+	}
 	f.Sections[resourcesSection].Figure, f.Sections[resourcesSection].Unit, f.Sections[resourcesSection].Spark = groupDigits(builds), "builds today", sparkLine(days)
 	return f, nil
+}
+
+// windowSteps samples a cumulative [unixDay, count] series once per UTC day
+// over the last days calendar days through endDay, clamping the start to the
+// first recorded day so short histories do not open with empty padding.
+func windowSteps(steps [][2]int64, endDay time.Time, days int) []int64 {
+	if len(steps) == 0 {
+		return nil
+	}
+	const daySec = 24 * 60 * 60
+	end := endDay.Unix()
+	start := max(steps[0][0], end-int64(days-1)*daySec)
+	if start > end {
+		return nil
+	}
+	ys := make([]int64, 0, int((end-start)/daySec)+1)
+	var cur int64
+	i := 0
+	for t := start; t <= end; t += daySec {
+		for i < len(steps) && steps[i][0] <= t {
+			cur = steps[i][1]
+			i++
+		}
+		ys = append(ys, cur)
+	}
+	return ys
 }
 
 // sparkLine draws ys left to right across the sparkline box, scaled to their
