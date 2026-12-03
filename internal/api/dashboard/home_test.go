@@ -107,6 +107,7 @@ func TestIndexRendersHome(t *testing.T) {
 	// and it has no top 1,000.
 	for _, want := range []string{
 		`>83.3%<`, `>80%</b> of 5 versions attempted`, `id="home-cumulative"`, `"EndLabels":true`,
+		`class="chips range-picker"`, `data-src="home-cumulative" data-range`, `data-src="home-activity" data-range`,
 		`href="/coverage?eco=npm"`, `<span>All 300</span>`, `class="warn" style="width: 50.0%"`, `&ndash;`,
 		`data-chart="columns"`, `data-k="needs triage"`, `style="width: 100.0%"`,
 		`href="/session/s-d1"`, `The lockfile is untracked.`, `<b>1</b> packages with a give-up`,

@@ -142,6 +142,10 @@ span.cause:focus { white-space: normal; overflow-wrap: anywhere; outline: none; 
    only the is-<key> rows. */
 .list-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; margin: 28px 0 12px; }
 .list-head h2 { margin: 0; }
+.chart-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 8px 0 14px; }
+.card .chart-foot { margin-bottom: 0; }
+.chart-foot .legend { margin-top: 0; }
+.range-picker[hidden], .range-picker [hidden] { display: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chip { padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: #fff; color: var(--secondary); font-size: 0.82rem; font-weight: 600; cursor: pointer; }
 .tab-radio:checked + .chip { border-color: var(--heading); background: var(--heading); color: var(--bg); }

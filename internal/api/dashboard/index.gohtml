@@ -30,10 +30,13 @@
             {{- end}}{{end}}
         </div>
         {{- with .Cumulative}}
-        <div class="chart" data-chart="series" data-src="home-cumulative" data-h="170" data-label="Package versions and packages reproduced, cumulative by day"></div>
-        <div class="legend">
-            <span class="legend-item"><i class="key-line ok"></i>Versions</span>
-            <span class="legend-item"><i class="key-dash ok-deep"></i>Packages</span>
+        <div class="chart" data-chart="series" data-src="home-cumulative" data-range data-h="170" data-label="Package versions and packages reproduced, cumulative by day"></div>
+        <div class="chart-foot">
+            <div class="legend">
+                <span class="legend-item"><i class="key-line ok"></i>Versions</span>
+                <span class="legend-item"><i class="key-dash ok-deep"></i>Packages</span>
+            </div>
+            {{template "range-picker"}}
         </div>
         <script type="application/json" id="home-cumulative">{{.}}</script>
         {{- end}}
@@ -65,7 +68,7 @@
                     <span class="legend-item"><i class="swatch bad"></i>Failed</span>
                 </span>
             </div>
-            <div class="chart" data-chart="columns" data-src="home-activity" data-h="170" data-label="Completed builds per day, succeeded and failed"></div>
+            <div class="chart" data-chart="columns" data-src="home-activity" data-range data-h="170" data-label="Completed builds per day, succeeded and failed"></div>
             <script type="application/json" id="home-activity">{{.Activity}}</script>
         </section>
         {{- with .Campaigns}}

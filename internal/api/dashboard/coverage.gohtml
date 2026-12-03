@@ -18,7 +18,10 @@
 </div>
 {{with .Overview}}
 {{template "ecocards" (.Only $.Eco)}}
-{{template "standing-legend"}}
+<div class="chart-foot">
+    {{template "standing-legend"}}
+    {{template "range-picker"}}
+</div>
 <script type="application/json" id="overview">{{.}}</script>
 {{end}}
 {{$campaigns := false}}{{range .Ecos}}{{if and .HasQueue (or (not $.Eco) (eq .Ecosystem $.Eco))}}{{$campaigns = true}}{{end}}{{end}}
