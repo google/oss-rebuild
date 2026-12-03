@@ -777,8 +777,8 @@ func TestGCBPlannerBuildScriptWithSyscallMonitor(t *testing.T) {
 			export TID=$(docker run --name=tetragon --detach --pid=host --cgroupns=host --privileged -v=/workspace/tetragon.jsonl:/workspace/tetragon.jsonl -v=/workspace/tetragon/:/workspace/tetragon/ -v=/sys/kernel/btf/vmlinux:/var/lib/tetragon/btf quay.io/cilium/tetragon:v1.4.1 /usr/bin/tetragon --tracing-policy-dir=/workspace/tetragon/ --export-filename=/workspace/tetragon.jsonl --export-file-max-size-mb=2048)
 			grep -q "Listening for events..." <(docker logs --follow $TID 2>&1) || (docker logs $TID && exit 1)
 			TETRAGON_PID=$(docker inspect -f '{{.State.Pid}}' tetragon)
-			SYSGRAPH_PID=0
-			PROXY_PID=0
+			SYSGRAPH_PID=$TETRAGON_PID
+			PROXY_PID=$TETRAGON_PID
 			`)[1:] + policyBlock() + textwrap.Dedent(`
 			cat <<'EOS' | docker buildx build --tag=img -
 			`)[1:] + plan.Dockerfile + "\nEOS" + textwrap.Dedent(`
@@ -857,7 +857,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 					docker logs --follow sysgraph &
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
-					PROXY_PID=0
+					PROXY_PID=$TETRAGON_PID
 					`)[1:] + policyBlock() + textwrap.Dedent(`
 					cat <<'EOS' | docker buildx build --tag=img -
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
@@ -899,7 +899,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 					docker logs --follow sysgraph &
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
-					PROXY_PID=0
+					PROXY_PID=$TETRAGON_PID
 					`)[1:] + policyBlock() + textwrap.Dedent(`
 					cat <<'EOS' | docker buildx build --tag=img -
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`

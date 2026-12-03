@@ -29,8 +29,8 @@ type upload struct {
 }
 
 // tetragonPoliciesYaml contains the Tetragon policies used for build syscall monitoring.
-// NOTE: $TETRAGON_PID is a shell variable placeholder expanded at runtime
-// using the tetragon container's host PID inside an unquoted heredoc.
+// NOTE: $TETRAGON_PID, $SYSGRAPH_PID, and $PROXY_PID are host PIDs expanded at runtime
+// inside an unquoted heredoc.
 var tetragonPoliciesYaml = []string{`apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
@@ -65,7 +65,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -88,7 +88,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -107,7 +107,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -132,7 +132,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -153,7 +153,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -176,7 +176,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -202,7 +202,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -221,7 +221,7 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
         - $TETRAGON_PID
         - $SYSGRAPH_PID
@@ -343,9 +343,10 @@ var gcbStandardBuildTpl = template.Must(
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
 			{{- else}}
-			SYSGRAPH_PID=0
+			{{- /* Reuse TETRAGON_PID for absent containers since default 0 matches 'all'. */}}
+			SYSGRAPH_PID=$TETRAGON_PID
 			{{- end}}
-			PROXY_PID=0
+			PROXY_PID=$TETRAGON_PID
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
@@ -484,11 +485,11 @@ var gcbProxyBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- else}}
-			SYSGRAPH_PID=0
-			PROXY_PID=0
+			{{- /* Reuse TETRAGON_PID for absent containers since default 0 matches 'all'. */}}
+			SYSGRAPH_PID=$TETRAGON_PID
 			{{- end}}
+			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
