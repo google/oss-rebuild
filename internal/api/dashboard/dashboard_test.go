@@ -150,6 +150,45 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestCacheControl(t *testing.T) {
+	const cc = "public, max-age=60, stale-while-revalidate=300"
+	const imm = "public, max-age=31536000, immutable"
+	tests := []struct {
+		name, value, method, existing, want string
+		code                                int
+		implicit                            bool
+	}{
+		{"Disabled", "", http.MethodGet, "", "", http.StatusOK, false},
+		{"ImplicitOK", cc, http.MethodGet, "", cc, 0, true},
+		{"ExplicitOK", cc, http.MethodGet, "", cc, http.StatusOK, false},
+		{"HeadOK", cc, http.MethodHead, "", cc, http.StatusOK, false},
+		{"PostSkipped", cc, http.MethodPost, "", "", http.StatusOK, false},
+		{"PreservesExisting", cc, http.MethodGet, imm, imm, http.StatusOK, false},
+		{"ErrorNotCached", cc, http.MethodGet, "", "", http.StatusInternalServerError, false},
+		{"RedirectNotCached", cc, http.MethodGet, "", "", http.StatusFound, false},
+		{"NoContentNotCached", cc, http.MethodGet, "", "", http.StatusNoContent, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := CacheControl(tc.value, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.existing != "" {
+					w.Header().Set("Cache-Control", tc.existing)
+				}
+				if tc.implicit {
+					_, _ = w.Write([]byte("ok"))
+					return
+				}
+				w.WriteHeader(tc.code)
+			}))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, "/", nil))
+			if diff := cmp.Diff(tc.want, rec.Header().Get("Cache-Control")); diff != "" {
+				t.Errorf("Cache-Control mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestTemplatesAllowStrictCSP(t *testing.T) {
 	scriptTag := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	inlineHandler := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)

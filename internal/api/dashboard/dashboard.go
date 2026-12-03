@@ -86,6 +86,42 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// CacheControl sets Cache-Control to value on 200 GET and HEAD responses that
+// leave it unset, preserving immutable asset headers and uncached errors.
+func CacheControl(value string, next http.Handler) http.Handler {
+	if value == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(&cacheWriter{ResponseWriter: w, value: value}, r)
+	})
+}
+
+type cacheWriter struct {
+	http.ResponseWriter
+	value string
+	wrote bool
+}
+
+func (w *cacheWriter) WriteHeader(code int) {
+	if !w.wrote && code == http.StatusOK && w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", w.value)
+	}
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *cacheWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
 // asset is a file the pages link, with a digest of its content that the
 // links carry.
 type asset struct{ content, version string }

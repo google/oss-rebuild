@@ -39,6 +39,7 @@ var (
 	logsBucket     = flag.String("logs-bucket", "", "GCS bucket containing build logs, which attempt pages link to")
 	rundexURI      = flag.String("rundex", "", "Snapshot database URI to serve rundex reads from (supported schemes: gs, file). If empty, reads Firestore directly")
 	sessionsBucket = flag.String("sessions-bucket", "", "GCS bucket containing agent session transcripts")
+	cacheControl   = flag.String("cache-control", "", "Cache-Control header for 200 GET and HEAD responses without one")
 )
 
 var egressCfg httpegress.Config
@@ -230,7 +231,8 @@ func main() {
 	}
 	addr := fmt.Sprintf(":%d", *port)
 	log.Printf("Starting dashboard on %s\n", addr)
-	if err := http.ListenAndServe(addr, dashboard.SecurityHeaders(http.DefaultServeMux)); err != nil {
+	handler := dashboard.SecurityHeaders(dashboard.CacheControl(*cacheControl, http.DefaultServeMux))
+	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
 }
