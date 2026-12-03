@@ -484,11 +484,10 @@ var gcbProxyBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- else}}
 			SYSGRAPH_PID=0
-			PROXY_PID=0
 			{{- end}}
+			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
