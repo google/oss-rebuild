@@ -28,10 +28,11 @@ type upload struct {
 	To   string
 }
 
-// tetragonPoliciesYaml contains the Tetragon policies used for build syscall monitoring.
-// NOTE: $TETRAGON_PID is a shell variable placeholder expanded at runtime
-// using the tetragon container's host PID inside an unquoted heredoc.
-var tetragonPoliciesYaml = []string{`apiVersion: cilium.io/v1alpha1
+// tetragonPolicyTpls contains the Tetragon policy templates used for build syscall monitoring.
+// NOTE: $TETRAGON_PID, $SYSGRAPH_PID, and $PROXY_PID are shell variable placeholders
+// expanded at runtime using each container's host PID inside an unquoted heredoc.
+var tetragonPolicyTpls = []*template.Template{
+	template.Must(template.New("sysgraph").Parse(`apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
   name: "sysgraph"
@@ -65,11 +66,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "security_mmap_file"
     syscall: false
     args:
@@ -88,11 +89,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "security_path_truncate"
     syscall: false
     args:
@@ -107,11 +108,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "security_path_rename"
     syscall: false
     args:
@@ -132,11 +133,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "security_path_unlink"
     syscall: false
     args:
@@ -153,11 +154,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "list:dup"
     syscall: true
     args:
@@ -176,11 +177,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
       matchArgs:
       - index: 1
         operator: Equal
@@ -202,11 +203,11 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
+        {{- range .}}
+        - {{.}}
+        {{- end}}
   - call: "tcp_connect"
     syscall: false
     args:
@@ -221,12 +222,31 @@ spec:
       matchPIDs:
       - operator: NotIn
         followForks: true
-        isNamespacePID: true
+        isNamespacePID: false
         values:
-        - $TETRAGON_PID
-        - $SYSGRAPH_PID
-        - $PROXY_PID
-`,
+        {{- range .}}
+        - {{.}}
+        {{- end}}
+`)),
+}
+
+func renderTetragonPolicies(hasSysgraph, hasProxy bool) ([]string, error) {
+	pids := []string{"$TETRAGON_PID"}
+	if hasSysgraph {
+		pids = append(pids, "$SYSGRAPH_PID")
+	}
+	if hasProxy {
+		pids = append(pids, "$PROXY_PID")
+	}
+	policies := make([]string, len(tetragonPolicyTpls))
+	for i, tpl := range tetragonPolicyTpls {
+		var buf bytes.Buffer
+		if err := tpl.Execute(&buf, pids); err != nil {
+			return nil, err
+		}
+		policies[i] = buf.String()
+	}
+	return policies, nil
 }
 
 type gcbContainerArgs struct {
@@ -342,10 +362,7 @@ var gcbStandardBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			{{- else}}
-			SYSGRAPH_PID=0
 			{{- end}}
-			PROXY_PID=0
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
@@ -484,11 +501,8 @@ var gcbProxyBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
-			{{- else}}
-			SYSGRAPH_PID=0
-			PROXY_PID=0
 			{{- end}}
+			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
@@ -750,13 +764,20 @@ func (p *Planner) generateStandardBuildScript(target rebuild.Target, dockerfile 
 			log.Println("Warning: instructions requested privileged execution but this planner does not allow privileged builds.")
 		}
 	}
+	var syscallPolicies []string
+	if opts.UseSyscallMonitor {
+		syscallPolicies, err = renderTetragonPolicies(tetragonSysgraphURL != "", false)
+		if err != nil {
+			return "", errors.Wrap(err, "failed to render syscall policies")
+		}
+	}
 	var buf bytes.Buffer
 	if err := gcbStandardBuildTpl.Execute(&buf, map[string]any{
 		"TargetStr":            fmt.Sprintf("%+v", target),
 		"Dockerfile":           dockerfile,
 		"Privileged":           privileged,
 		"UseSyscallMonitor":    opts.UseSyscallMonitor,
-		"SyscallPolicies":      tetragonPoliciesYaml,
+		"SyscallPolicies":      syscallPolicies,
 		"TimewarpAuth":         timewarpAuth,
 		"ServiceAccountEmail":  serviceAccountEmail,
 		"TetragonSysgraphURL":  tetragonSysgraphURL,
@@ -791,13 +812,20 @@ func (p *Planner) generateProxyBuildScript(target rebuild.Target, dockerfile str
 			log.Println("Warning: instructions requested privileged execution but this planner does not allow privileged builds.")
 		}
 	}
+	var syscallPolicies []string
+	if opts.UseSyscallMonitor {
+		syscallPolicies, err = renderTetragonPolicies(tetragonSysgraphURL != "", true)
+		if err != nil {
+			return "", errors.Wrap(err, "failed to render syscall policies")
+		}
+	}
 	var buf bytes.Buffer
 	if err := gcbProxyBuildTpl.Execute(&buf, map[string]any{
 		"TargetStr":            fmt.Sprintf("%+v", target),
 		"Dockerfile":           dockerfile,
 		"Privileged":           privileged,
 		"UseSyscallMonitor":    opts.UseSyscallMonitor,
-		"SyscallPolicies":      tetragonPoliciesYaml,
+		"SyscallPolicies":      syscallPolicies,
 		"TimewarpAuth":         timewarpAuth,
 		"ProxyURL":             proxyURL,
 		"ProxyAuth":            proxyAuth,

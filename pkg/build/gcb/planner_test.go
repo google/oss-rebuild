@@ -18,6 +18,7 @@ import (
 	"github.com/google/oss-rebuild/pkg/rebuild/flow"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	"google.golang.org/api/cloudbuild/v1"
+	"gopkg.in/yaml.v3"
 )
 
 func TestMakeDockerfile(t *testing.T) {
@@ -715,14 +716,120 @@ func TestGCBPlannerNoSaveWhenFlagFalse(t *testing.T) {
 	}
 }
 
-func policyBlock() string {
+func policyBlock(t *testing.T, hasSysgraph, hasProxy bool) string {
+	t.Helper()
+	policies, err := renderTetragonPolicies(hasSysgraph, hasProxy)
+	if err != nil {
+		t.Fatalf("renderTetragonPolicies(%v, %v): %v", hasSysgraph, hasProxy, err)
+	}
 	var b string
-	for i, policy := range tetragonPoliciesYaml {
+	for i, policy := range policies {
 		b += fmt.Sprintf(
 			"cat > /workspace/tetragon/policy_%d.yaml <<EOPOLICY\n%sEOPOLICY\ndocker exec tetragon tetra tracingpolicy add /workspace/tetragon/policy_%d.yaml\n",
 			i, policy, i)
 	}
 	return b
+}
+
+func TestRenderTetragonPolicies(t *testing.T) {
+	type pidSelector struct {
+		Operator       string   `yaml:"operator"`
+		FollowForks    bool     `yaml:"followForks"`
+		IsNamespacePID bool     `yaml:"isNamespacePID"`
+		Values         []string `yaml:"values"`
+	}
+	type tracingPolicy struct {
+		Spec struct {
+			KProbes []struct {
+				Call      string `yaml:"call"`
+				Selectors []struct {
+					MatchPIDs []pidSelector `yaml:"matchPIDs"`
+				} `yaml:"selectors"`
+			} `yaml:"kprobes"`
+		} `yaml:"spec"`
+	}
+	for _, tc := range []struct {
+		name        string
+		hasSysgraph bool
+		hasProxy    bool
+		wantPIDs    []string
+	}{
+		{name: "StandardRaw", hasSysgraph: false, hasProxy: false, wantPIDs: []string{"$TETRAGON_PID"}},
+		{name: "StandardSysgraph", hasSysgraph: true, hasProxy: false, wantPIDs: []string{"$TETRAGON_PID", "$SYSGRAPH_PID"}},
+		{name: "ProxyRaw", hasSysgraph: false, hasProxy: true, wantPIDs: []string{"$TETRAGON_PID", "$PROXY_PID"}},
+		{name: "ProxySysgraph", hasSysgraph: true, hasProxy: true, wantPIDs: []string{"$TETRAGON_PID", "$SYSGRAPH_PID", "$PROXY_PID"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policies, err := renderTetragonPolicies(tc.hasSysgraph, tc.hasProxy)
+			if err != nil {
+				t.Fatalf("renderTetragonPolicies: %v", err)
+			}
+			for _, raw := range policies {
+				var tp tracingPolicy
+				if err := yaml.Unmarshal([]byte(raw), &tp); err != nil {
+					t.Fatalf("yaml.Unmarshal: %v\n%s", err, raw)
+				}
+				if len(tp.Spec.KProbes) == 0 {
+					t.Fatal("expected at least one kprobe")
+				}
+				for _, kp := range tp.Spec.KProbes {
+					for _, sel := range kp.Selectors {
+						for _, mp := range sel.MatchPIDs {
+							if mp.Operator != "NotIn" || !mp.FollowForks || mp.IsNamespacePID {
+								t.Errorf("kprobe %s matchPIDs = %+v, want NotIn, followForks=true, isNamespacePID=false", kp.Call, mp)
+							}
+							if diff := cmp.Diff(tc.wantPIDs, mp.Values); diff != "" {
+								t.Errorf("kprobe %s matchPIDs.values mismatch (-want +got):\n%s", kp.Call, diff)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGCBPlannerRawProxySyscallMonitor(t *testing.T) {
+	planner := NewPlanner(PlannerConfig{
+		ServiceAccount: "test@test.iam.gserviceaccount.com",
+	})
+	input := rebuild.Input{
+		Target: rebuild.Target{
+			Ecosystem: rebuild.NPM,
+			Package:   "test-package",
+			Version:   "1.0.0",
+			Artifact:  "test-package-1.0.0.tgz",
+		},
+		Strategy: &rebuild.ManualStrategy{
+			Location:   rebuild.Location{Repo: "github.com/example", Ref: "main", Dir: "src"},
+			Build:      "npm run build",
+			OutputPath: "dist/test-package-1.0.0.tgz",
+		},
+	}
+	plan, err := planner.GeneratePlan(context.Background(), input, build.PlanOptions{
+		UseSyscallMonitor: true,
+		UseNetworkProxy:   true,
+		Resources: build.Resources{
+			BaseImageConfig: build.BaseImageConfig{Default: "docker.io/library/alpine:3.19"},
+			AssetStore:      rebuild.NewFilesystemAssetStore(memfs.New()),
+			ToolURLs: map[build.ToolType]string{
+				build.ProxyTool: "https://storage.googleapis.com/bucket/proxy",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GeneratePlan: %v", err)
+	}
+	script := plan.Steps[0].Script
+	if !strings.Contains(script, "PROXY_PID=$(docker inspect -f '{{.State.Pid}}' proxy)\n") {
+		t.Errorf("script missing PROXY_PID assignment:\n%s", script)
+	}
+	if strings.Contains(script, "SYSGRAPH_PID") {
+		t.Errorf("raw proxy script should not reference SYSGRAPH_PID:\n%s", script)
+	}
+	if !strings.Contains(script, policyBlock(t, false, true)) {
+		t.Errorf("script missing raw proxy policy block:\n%s", script)
+	}
 }
 
 func TestGCBPlannerBuildScriptWithSyscallMonitor(t *testing.T) {
@@ -777,9 +884,7 @@ func TestGCBPlannerBuildScriptWithSyscallMonitor(t *testing.T) {
 			export TID=$(docker run --name=tetragon --detach --pid=host --cgroupns=host --privileged -v=/workspace/tetragon.jsonl:/workspace/tetragon.jsonl -v=/workspace/tetragon/:/workspace/tetragon/ -v=/sys/kernel/btf/vmlinux:/var/lib/tetragon/btf quay.io/cilium/tetragon:v1.4.1 /usr/bin/tetragon --tracing-policy-dir=/workspace/tetragon/ --export-filename=/workspace/tetragon.jsonl --export-file-max-size-mb=2048)
 			grep -q "Listening for events..." <(docker logs --follow $TID 2>&1) || (docker logs $TID && exit 1)
 			TETRAGON_PID=$(docker inspect -f '{{.State.Pid}}' tetragon)
-			SYSGRAPH_PID=0
-			PROXY_PID=0
-			`)[1:] + policyBlock() + textwrap.Dedent(`
+			`)[1:] + policyBlock(t, false, false) + textwrap.Dedent(`
 			cat <<'EOS' | docker buildx build --tag=img -
 			`)[1:] + plan.Dockerfile + "\nEOS" + textwrap.Dedent(`
 
@@ -857,8 +962,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 					docker logs --follow sysgraph &
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
-					PROXY_PID=0
-					`)[1:] + policyBlock() + textwrap.Dedent(`
+					`)[1:] + policyBlock(t, true, false) + textwrap.Dedent(`
 					cat <<'EOS' | docker buildx build --tag=img -
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
 
@@ -899,8 +1003,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 					docker logs --follow sysgraph &
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
-					PROXY_PID=0
-					`)[1:] + policyBlock() + textwrap.Dedent(`
+					`)[1:] + policyBlock(t, true, false) + textwrap.Dedent(`
 					cat <<'EOS' | docker buildx build --tag=img -
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
 
@@ -978,7 +1081,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker logs --follow sysgraph &
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
 					PROXY_PID=$(docker inspect -f '{{.State.Pid}}' proxy)
-					`)[1:] + policyBlock() + textwrap.Dedent(`
+					`)[1:] + policyBlock(t, true, true) + textwrap.Dedent(`
 					cat <<'EOS' | sed "s|^RUN|RUN --mount=type=bind,from=certs,dst=/etc/ssl/certs --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE|" > /Dockerfile
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
 
