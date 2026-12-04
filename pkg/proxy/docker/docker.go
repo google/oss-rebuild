@@ -28,6 +28,8 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -37,6 +39,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	re "regexp"
 	"strings"
@@ -44,6 +47,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/oss-rebuild/internal/httpx"
 	"github.com/google/oss-rebuild/internal/proxy/dockerfs"
 	"github.com/google/oss-rebuild/pkg/proxy/cert"
 	"github.com/pkg/errors"
@@ -94,7 +98,7 @@ func (e containerNotFoundError) Error() string {
 	return "No such container: " + e.string
 }
 
-func resolveContainerID(c *UDSHTTPClient, id string) (string, error) {
+func resolveContainerID(c *httpx.BoundEndpointClient, id string) (string, error) {
 	log.Printf("Resolving container ID: %s", id)
 	resp, err := c.Get("/containers/" + id + "/json")
 	switch resp.StatusCode {
@@ -138,195 +142,6 @@ func createFile(fs dockerfs.Filesystem, content []byte, path string) error {
 		return errors.Wrap(err, "constructing file header")
 	}
 	return fs.WriteFile(&dockerfs.File{Path: path, Metadata: *hdr, Contents: content})
-}
-
-func ensureHostConfig(img map[string]any, imageSpec []byte) (map[string]any, error) {
-	if img == nil {
-		return nil, errors.Errorf("unexpected null imageSpec\nBody: %s", string(imageSpec))
-	}
-	switch hostConfig := img["HostConfig"].(type) {
-	case map[string]any:
-		return hostConfig, nil
-	case nil:
-		m := make(map[string]any)
-		img["HostConfig"] = m
-		return m, nil
-	default:
-		return nil, errors.Errorf("unexpected type of HostConfig\nBody: %s", string(imageSpec))
-	}
-}
-
-func addBinding(imageSpec []byte, from, to, mode string) (newSpec []byte, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return nil, errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	hostConfig, err := ensureHostConfig(img, imageSpec)
-	if err != nil {
-		return nil, err
-	}
-	newBinding := strings.Join([]string{from, to, mode}, ":")
-	bindsObj, ok := hostConfig["Binds"]
-	if !ok || bindsObj == nil {
-		hostConfig["Binds"] = []any{newBinding}
-	} else {
-		binds, ok := bindsObj.([]any)
-		if !ok {
-			return nil, errors.Errorf("unexpected type of HostConfig.Binds\nBody: %s", string(imageSpec))
-		}
-		hostConfig["Binds"] = append(binds, newBinding)
-	}
-	newSpec, err = json.Marshal(img)
-	if err != nil {
-		return nil, errors.Errorf("failed to re-marshal json: %s\nStruct: %s", err, img)
-	}
-	return newSpec, nil
-}
-
-func getNetwork(imageSpec []byte) (network string, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return "", errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	if img["HostConfig"] == nil {
-		return "", errors.Wrap(iofs.ErrNotExist, "reading HostConfig")
-	}
-	hostConfig, ok := img["HostConfig"].(map[string]any)
-	if !ok {
-		return "", errors.Errorf("unexpected type of HostConfig\nBody: %s", string(imageSpec))
-	}
-	if hostConfig["NetworkMode"] == nil {
-		return "", errors.Wrap(iofs.ErrNotExist, "reading NetworkMode")
-	}
-	network, ok = hostConfig["NetworkMode"].(string)
-	if !ok {
-		return "", errors.Errorf("unexpected type of HostConfig.NetworkMode\nBody: %s", string(imageSpec))
-	}
-	return network, nil
-}
-
-func setNetwork(imageSpec []byte, network string) (newSpec []byte, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return nil, errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	hostConfig, err := ensureHostConfig(img, imageSpec)
-	if err != nil {
-		return nil, err
-	}
-	hostConfig["NetworkMode"] = network
-	// NOTE: Docker 29 clients populate NetworkingConfig.EndpointsConfig even
-	// when --network is omitted, which conflicts with an overridden
-	// HostConfig.NetworkMode.
-	switch netCfg := img["NetworkingConfig"].(type) {
-	case map[string]any:
-		delete(netCfg, "EndpointsConfig")
-	case nil:
-	default:
-		return nil, errors.Errorf("unexpected type of NetworkingConfig\nBody: %s", string(imageSpec))
-	}
-	newSpec, err = json.Marshal(img)
-	if err != nil {
-		return nil, errors.Errorf("failed to re-marshal json: %s\nStruct: %s", err, img)
-	}
-	return newSpec, nil
-}
-
-func getEnvVar(imageSpec []byte, avar string) (val string, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return "", errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	raw, ok := img["Env"]
-	var envs []any
-	if ok && raw != nil {
-		envs, ok = img["Env"].([]any)
-		if !ok {
-			return "", errors.Errorf("unexpected type of Env\nBody: %s", string(imageSpec))
-		}
-	}
-	// NOTE: Last one wins!
-	var found bool
-	for _, env := range envs {
-		if e, ok := env.(string); ok && strings.HasPrefix(e, avar+"=") {
-			val = strings.TrimPrefix(e, avar+"=")
-			found = true
-		}
-	}
-	if !found {
-		return "", iofs.ErrNotExist
-	}
-	return val, nil
-}
-
-func addEnvVars(imageSpec []byte, newVars []string) (newSpec []byte, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return nil, errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	raw, ok := img["Env"]
-	var envs []any
-	if ok && raw != nil {
-		envs, ok = img["Env"].([]any)
-		if !ok {
-			return nil, errors.Errorf("unexpected type of Env\nBody: %s", string(imageSpec))
-		}
-	}
-	var patched []any
-	for _, newVar := range newVars {
-		patched = append(patched, newVar)
-	}
-	envs = append(envs, patched...)
-	img["Env"] = envs
-	newSpec, err = json.Marshal(img)
-	if err != nil {
-		return nil, errors.Errorf("failed to re-marshal json: %s\nStruct: %s", err, img)
-	}
-	return newSpec, nil
-}
-
-func removeEnvVars(imageSpec []byte, varNames []string) (newSpec []byte, err error) {
-	img := make(map[string]any)
-	if err = json.Unmarshal(imageSpec, &img); err != nil {
-		return nil, errors.Errorf("failed to unmarshal json: %s\nBody: %s", err, string(imageSpec))
-	}
-	raw, ok := img["Env"]
-	if !ok || raw == nil {
-		return imageSpec, nil
-	}
-	envs, ok := img["Env"].([]any)
-	if !ok {
-		return nil, errors.Errorf("unexpected type of Env\nBody: %s", string(imageSpec))
-	}
-	stripped := make([]string, 0)
-	for i := range envs {
-		env, ok := envs[len(envs)-i-1].(string)
-		if !ok {
-			return nil, errors.Errorf("unexpected type of Env #%d\nBody: %s", i, string(imageSpec))
-		}
-		var j int
-		var varName string
-		for j, varName = range varNames {
-			if env == varName || strings.HasPrefix(env, varName+"=") {
-				goto skip
-			}
-		}
-		stripped = append(stripped, env)
-		continue
-	skip:
-		varNames[j] = varNames[len(varNames)-1]
-		varNames = varNames[:len(varNames)-1]
-	}
-	// Reverse list.
-	for i := range stripped[:(len(stripped)+1)/2] {
-		stripped[i], stripped[len(stripped)-i-1] = stripped[len(stripped)-i-1], stripped[i]
-	}
-	img["Env"] = stripped
-	newSpec, err = json.Marshal(img)
-	if err != nil {
-		return nil, errors.Errorf("failed to re-marshal json: %s\nStruct: %s", err, img)
-	}
-	return newSpec, nil
 }
 
 func trimQuotes(in string) string {
@@ -377,6 +192,7 @@ func getActionType(req *http.Request) (actionType, string) {
 }
 
 var (
+	httpBadRequestResponse          = []byte("HTTP/1.1 400 Bad Request\r\n\r\n")
 	httpInternalServerErrorResponse = []byte("HTTP/1.1 500 Internal Server Error\r\n\r\n")
 	httpNotFoundResponse            = []byte("HTTP/1.1 404 Not Found\r\n\r\n")
 	nullJSONBody                    = []byte("null\n")
@@ -522,7 +338,19 @@ func (d *ContainerTruststorePatcher) leasePatchSet(container string) *patchSet {
 }
 
 // Proxy serves the Docker API while patching the container truststore.
-func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerAddr string) {
+func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerHost string) {
+	transport, err := httpx.NewBoundEndpointTransport(dockerHost)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if transport.Endpoint.Scheme == "https" {
+		// TODO: Support https endpoints once requests use http.Transport directly.
+		log.Fatalf("unsupported docker host scheme: %s", transport.Endpoint.Scheme)
+	}
+	// Avoid HTTP/2 or proxy env vars when talking to the Docker daemon.
+	transport.Proxy = nil
+	transport.ForceAttemptHTTP2 = false
+	dialAddr := net.JoinHostPort(transport.Endpoint.Hostname(), cmp.Or(transport.Endpoint.Port(), "80"))
 	proxyChan := make(chan net.Conn, 1)
 	udsChan := make(chan net.Conn, 1)
 
@@ -581,16 +409,16 @@ func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerAddr string) {
 		case c = <-proxyChan:
 		case c = <-udsChan:
 		}
-		s, err := net.Dial("unix", dockerAddr)
+		s, err := transport.DialContext(context.Background(), "tcp", dialAddr)
 		if err != nil {
 			log.Printf("Failed to establish connection: %s", err)
 			continue
 		}
-		go d.proxyRequest(c, s)
+		go d.proxyRequest(c, s, transport)
 	}
 }
 
-func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Conn) {
+func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Conn, transport *httpx.BoundEndpointTransport) {
 	defer clientConn.Close()
 	defer serverConn.Close()
 	// Read request from client.
@@ -600,7 +428,17 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 		return
 	}
 	log.Printf("Proxying request: %s %s", req.Method, req.URL.RequestURI())
-	serverClient := NewUDSHTTPClient(serverConn.RemoteAddr().String())
+	// Reject non-canonical paths so ResolveURL cannot normalize an unmatched path into a matched route.
+	escaped := req.URL.EscapedPath()
+	clean := path.Clean("/" + escaped)
+	if strings.HasSuffix(escaped, "/") && clean != "/" {
+		clean += "/"
+	}
+	if escaped != clean {
+		clientConn.Write(httpBadRequestResponse)
+		return
+	}
+	serverClient := httpx.NewBoundEndpointClient(transport)
 	action, id := getActionType(req)
 	switch action {
 	case patchEnvVarsDuring:
@@ -913,7 +751,9 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 		}()
 	}
 	// Round-trip request to API server and complete request with client..
-	// TODO: Use uds HTTPClient once Upgrade works.
+	// TODO: Use HTTPClient once Upgrade works.
+	req.URL = transport.ResolveURL(req.URL)
+	req.Host = req.URL.Host
 	if err := req.Write(serverConn); err != nil {
 		log.Printf("Failed to write client request: %s", err)
 		clientConn.Write(httpInternalServerErrorResponse)

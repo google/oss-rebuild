@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,10 +18,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/oss-rebuild/internal/httpx"
 )
 
 var PEM = []byte(`-----BEGIN CERTIFICATE-----
@@ -130,12 +131,23 @@ func orFail(t *testing.T, err error) {
 	}
 }
 
+func must1(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func must[T any](v T, err error) T {
+	must1(err)
+	return v
+}
+
 func setupProxy(t *testing.T, sockName string, dtp *ContainerTruststorePatcher) net.Conn {
 	t.Helper()
-	c, err := net.Dial("unix", sockName)
-	orFail(t, err)
+	transport := must(httpx.NewBoundEndpointTransport(sockName))
+	c := must(net.Dial("unix", sockName))
 	clientIn, clientOut := net.Pipe()
-	go dtp.proxyRequest(clientOut, c)
+	go dtp.proxyRequest(clientOut, c, transport)
 	return clientIn
 }
 
@@ -224,6 +236,89 @@ func TestProxyReplacesStaleSocket(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("Proxy socket %s never reached mode 0660", sock)
+}
+
+func TestProxyTCPDockerHost(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+	backendLn := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer backendLn.Close()
+	backendSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.RequestURI != "/_ping" {
+				http.Error(w, "unexpected "+r.RequestURI, http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go backendSrv.Serve(backendLn)
+	defer backendSrv.Close()
+
+	proxySock := tempSocketName(t)
+	go ctp.Proxy("unix://"+proxySock, "tcp://"+backendLn.Addr().String())
+	var conn net.Conn
+	var err error
+	for range 100 {
+		conn, err = net.Dial("unix", proxySock)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	must1(err)
+	defer conn.Close()
+
+	req := must(http.NewRequest(http.MethodHead, "/_ping", http.NoBody))
+	must1(req.Write(conn))
+	resp := must(http.ReadResponse(bufio.NewReader(conn), req))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Unexpected return code: want=%d got=%d", http.StatusOK, resp.StatusCode)
+	}
+}
+
+func TestProxyRejectsNonCanonicalPaths(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+	var backendCalled atomic.Bool
+	backendLn := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer backendLn.Close()
+	backendSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backendCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go backendSrv.Serve(backendLn)
+	defer backendSrv.Close()
+
+	proxySock := tempSocketName(t)
+	go ctp.Proxy("unix://"+proxySock, "tcp://"+backendLn.Addr().String())
+	var conn net.Conn
+	var err error
+	for range 100 {
+		conn, err = net.Dial("unix", proxySock)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	must1(err)
+
+	for _, rawPath := range []string{"//containers/create", "/foo/../containers/create"} {
+		conn := must(net.Dial("unix", proxySock))
+		rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", rawPath)
+		must(io.WriteString(conn, rawReq))
+		resp := must(http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost}))
+		resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("POST %s: status = %d, want 400", rawPath, resp.StatusCode)
+		}
+	}
+	if backendCalled.Load() {
+		t.Error("backend should not have been contacted for non-canonical paths")
+	}
 }
 
 func TestPatchOnStart(t *testing.T) {
@@ -979,224 +1074,5 @@ func TestNetworkOverrideOnCreate(t *testing.T) {
 	}
 	if _, ok := spec.NetworkingConfig["EndpointsConfig"]; ok {
 		t.Errorf("Unexpected EndpointsConfig in forwarded spec: %s", got)
-	}
-}
-
-func TestAddBinding(t *testing.T) {
-	for _, tc := range [](struct {
-		Body []byte
-		Src  string
-		Dest string
-		Mode string
-		Want []byte
-	}){
-		{[]byte(`{}`), "a", "b", "ro", []byte(`{"HostConfig":{"Binds":["a:b:ro"]}}`)},
-		{[]byte(`{"HostConfig":null}`), "a", "b", "ro", []byte(`{"HostConfig":{"Binds":["a:b:ro"]}}`)},
-		{[]byte(`{"HostConfig":{}}`), "a", "b", "ro", []byte(`{"HostConfig":{"Binds":["a:b:ro"]}}`)},
-		{[]byte(`{"HostConfig":{"Binds":[]}}`), "a", "b", "ro", []byte(`{"HostConfig":{"Binds":["a:b:ro"]}}`)},
-		{[]byte(`{"HostConfig":{"Binds":["1:2:ro"]}}`), "a", "b", "ro", []byte(`{"HostConfig":{"Binds":["1:2:ro","a:b:ro"]}}`)},
-	} {
-		got, err := addBinding(tc.Body, tc.Src, tc.Dest, tc.Mode)
-		if err != nil {
-			t.Fatalf("addBinding(%s, %v, %v, %v): got=%s, want=%s", tc.Body, tc.Src, tc.Dest, tc.Mode, err, tc.Want)
-		}
-		if bytes.Compare(tc.Want, got) != 0 {
-			t.Fatalf("addBinding(%s, %v, %v, %v): got=%s, want=%s", tc.Body, tc.Src, tc.Dest, tc.Mode, got, tc.Want)
-		}
-	}
-}
-
-func TestGetNetwork(t *testing.T) {
-	testCases := []struct {
-		name         string
-		imageSpec    []byte
-		wantNetwork  string
-		wantErr      bool
-		wantNotExist bool
-	}{
-		{
-			name:        "Valid network mode",
-			imageSpec:   []byte(`{"HostConfig": {"NetworkMode": "bridge"}}`),
-			wantNetwork: "bridge",
-		},
-		{
-			name:         "Missing HostConfig",
-			imageSpec:    []byte(`{}`),
-			wantErr:      true,
-			wantNotExist: true,
-		},
-		{
-			name:         "Missing NetworkMode",
-			imageSpec:    []byte(`{"HostConfig": {}}`),
-			wantErr:      true,
-			wantNotExist: true,
-		},
-		{
-			name:         "Null spec",
-			imageSpec:    []byte(`null`),
-			wantErr:      true,
-			wantNotExist: true,
-		},
-		{
-			name:      "Invalid JSON",
-			imageSpec: []byte(`{"HostConfig": {`),
-			wantErr:   true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			gotNetwork, err := getNetwork(tc.imageSpec)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("getNetwork() error = %v, wantErr %v", err, tc.wantErr)
-				return
-			}
-			if errors.Is(err, fs.ErrNotExist) != tc.wantNotExist {
-				t.Errorf("getNetwork() error = %v, wantNotExist %v", err, tc.wantNotExist)
-			}
-			if gotNetwork != tc.wantNetwork {
-				t.Errorf("getNetwork() = %v, want %v", gotNetwork, tc.wantNetwork)
-			}
-		})
-	}
-}
-
-func TestSetNetwork(t *testing.T) {
-	testCases := []struct {
-		name       string
-		imageSpec  []byte
-		newNetwork string
-		wantSpec   []byte
-		wantErr    bool
-	}{
-		{
-			name:       "Set new network",
-			imageSpec:  []byte(`{"HostConfig": {"NetworkMode": "bridge"}}`),
-			newNetwork: "host",
-			wantSpec:   []byte(`{"HostConfig":{"NetworkMode":"host"}}`),
-		},
-		{
-			name:       "Add network",
-			imageSpec:  []byte(`{"HostConfig": {}}`),
-			newNetwork: "host",
-			wantSpec:   []byte(`{"HostConfig":{"NetworkMode":"host"}}`),
-		},
-		{
-			name:       "Missing HostConfig",
-			imageSpec:  []byte(`{}`),
-			newNetwork: "host",
-			wantSpec:   []byte(`{"HostConfig":{"NetworkMode":"host"}}`),
-		},
-		{
-			name:       "Clears stale EndpointsConfig",
-			imageSpec:  []byte(`{"HostConfig":{"NetworkMode":"default"},"NetworkingConfig":{"EndpointsConfig":{"default":{}}}}`),
-			newNetwork: "container:build",
-			wantSpec:   []byte(`{"HostConfig":{"NetworkMode":"container:build"},"NetworkingConfig":{}}`),
-		},
-		{
-			name:       "Null spec",
-			imageSpec:  []byte(`null`),
-			newNetwork: "host",
-			wantErr:    true,
-		},
-		{
-			name:       "Invalid JSON",
-			imageSpec:  []byte(`{"HostConfig": {`),
-			newNetwork: "host",
-			wantErr:    true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			gotSpec, err := setNetwork(tc.imageSpec, tc.newNetwork)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("setNetwork() error = %v, wantErr %v", err, tc.wantErr)
-				return
-			}
-			if tc.wantErr {
-				return
-			}
-			if !bytes.Equal(gotSpec, tc.wantSpec) {
-				t.Errorf("setNetwork() = %s, want %s", gotSpec, tc.wantSpec)
-			}
-		})
-	}
-}
-
-func TestGetEnvVar(t *testing.T) {
-	for _, tc := range [](struct {
-		Body    []byte
-		Var     string
-		Want    string
-		WantErr error
-	}){
-		{[]byte(`{}`), "FOO", "", fs.ErrNotExist},
-		{[]byte(`{"Env":["BAR="]}`), "FOO", "", fs.ErrNotExist},
-		{[]byte(`{"Env":["FOO="]}`), "FOO", "", nil},
-		{[]byte(`{"Env":["FOO=a"]}`), "FOO", "a", nil},
-		{[]byte(`{"Env":["FOO='a'"]}`), "FOO", "'a'", nil},
-		{[]byte(`{"Env":["FOO='a'", "FOO='b'"]}`), "FOO", "'b'", nil},
-	} {
-		got, err := getEnvVar(tc.Body, tc.Var)
-		if tc.WantErr != nil {
-			if err.Error() != tc.WantErr.Error() {
-				t.Fatalf("getEnvVar(%s, %v): got=%s, want=%s", tc.Body, tc.Var, err, tc.Want)
-			}
-		}
-		if strings.Compare(tc.Want, got) != 0 {
-			t.Fatalf("getEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Var, got, tc.Want)
-		}
-	}
-}
-
-func TestAddEnvVars(t *testing.T) {
-	for _, tc := range [](struct {
-		Body []byte
-		Vars []string
-		Want []byte
-	}){
-		{[]byte(`{}`), []string{"FOO="}, []byte(`{"Env":["FOO="]}`)},
-		{[]byte(`{"Env":null}`), []string{"FOO="}, []byte(`{"Env":["FOO="]}`)},
-		{[]byte(`{"Env":[]}`), []string{"FOO="}, []byte(`{"Env":["FOO="]}`)},
-		{[]byte(`{"Env":["BAR="]}`), []string{"FOO="}, []byte(`{"Env":["BAR=","FOO="]}`)},
-		{[]byte(`{"Env":[]}`), []string{"FOO=", "BAR="}, []byte(`{"Env":["FOO=","BAR="]}`)},
-		{[]byte(`{"Env":[]}`), []string{"FOO=foo"}, []byte(`{"Env":["FOO=foo"]}`)},
-	} {
-		got, err := addEnvVars(tc.Body, tc.Vars)
-		if err != nil {
-			t.Fatalf("addEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, err, tc.Want)
-		}
-		if bytes.Compare(tc.Want, got) != 0 {
-			t.Fatalf("addEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, got, tc.Want)
-		}
-	}
-}
-
-func TestRemoveEnvVars(t *testing.T) {
-	for _, tc := range [](struct {
-		Body []byte
-		Vars []string
-		Want []byte
-	}){
-		{[]byte(`{}`), []string{"FOO"}, []byte(`{}`)},
-		{[]byte(`{"Env":[]}`), []string{"FOO"}, []byte(`{"Env":[]}`)},
-		{[]byte(`{"Env":["FOO="]}`), []string{"FOO"}, []byte(`{"Env":[]}`)},
-		{[]byte(`{"Env":["FOO=","BAR="]}`), []string{"FOO"}, []byte(`{"Env":["BAR="]}`)},
-		{[]byte(`{"Env":["BAR=","FOO="]}`), []string{"FOO"}, []byte(`{"Env":["BAR="]}`)},
-		{[]byte(`{"Env":["BAR=","FOO="]}`), []string{"FOO", "BAR"}, []byte(`{"Env":[]}`)},
-		{[]byte(`{"Env":["BAR=old","BAR=new","FOO=new"]}`), []string{"BAR", "FOO"}, []byte(`{"Env":["BAR=old"]}`)},
-		{[]byte(`{"Env":["BAR=","BAZ=","FOO="]}`), []string{"BAR"}, []byte(`{"Env":["BAZ=","FOO="]}`)},
-		{[]byte(`{"Env":["FOO=foo"]}`), []string{"FOO=foo"}, []byte(`{"Env":[]}`)},
-		{[]byte(`{"Env":["FOO=foo"]}`), []string{"FOO=bar"}, []byte(`{"Env":["FOO=foo"]}`)},
-		{[]byte(`{"Env":["FOO=old","FOO=new"]}`), []string{"FOO=old"}, []byte(`{"Env":["FOO=new"]}`)},
-	} {
-		got, err := removeEnvVars(tc.Body, tc.Vars)
-		if err != nil {
-			t.Fatalf("removeEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, err, tc.Want)
-		}
-		if bytes.Compare(tc.Want, got) != 0 {
-			t.Fatalf("removeEnvVars(%s, %v): got=%s, want=%s", tc.Body, tc.Vars, got, tc.Want)
-		}
 	}
 }
