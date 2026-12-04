@@ -21,8 +21,15 @@ type HTTPRequestLog struct {
 	Time     time.Time `json:"Time,omitempty"`
 }
 
+type DNSRequestLog struct {
+	Name string    `json:"Name"`
+	Type string    `json:"Type"`
+	Time time.Time `json:"Time,omitempty"`
+}
+
 type NetworkActivityLog struct {
 	HTTPRequests []HTTPRequestLog
+	DNSRequests  []DNSRequestLog `json:"DNSRequests,omitempty"`
 }
 
 func CaptureActivityLog(t *goproxy.ProxyHttpServer, mx *sync.Mutex) *NetworkActivityLog {

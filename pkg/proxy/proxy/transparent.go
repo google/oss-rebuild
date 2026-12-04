@@ -15,9 +15,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/elazarl/goproxy"
@@ -30,6 +33,57 @@ import (
 // TLS port to which proxied TLS traffic should be redirected.
 // Used to enable customization during testing.
 var tlsPort = "443"
+
+var (
+	errNonPublicAddr = errors.New("dialing non-public address is forbidden")
+	// RFC 4291 section 2.5.4: global unicast IPv6 addresses are allocated from 2000::/3.
+	publicIPv6Prefix = netip.MustParsePrefix("2000::/3")
+	// IANA special-purpose prefixes excluded from public internet egress (RFC 6890).
+	nonPublicPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+		netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918 private use
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 shared address space (CGNAT)
+		netip.MustParsePrefix("127.0.0.0/8"),     // RFC 1122 loopback
+		netip.MustParsePrefix("169.254.0.0/16"),  // RFC 3927 link-local and cloud metadata
+		netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918 private use
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 deprecated 6to4 relay anycast
+		netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918 private use
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("224.0.0.0/4"),     // RFC 5771 multicast
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved and broadcast
+		netip.MustParsePrefix("2001::/23"),       // RFC 2928 IETF protocol assignments and Teredo
+		netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+		netip.MustParsePrefix("3fff::/20"),       // RFC 9637 documentation
+	}
+)
+
+// isPublicAddr reports whether a is a globally routable public internet address.
+func isPublicAddr(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return false
+	}
+	a = a.Unmap()
+	if !a.IsGlobalUnicast() {
+		return false
+	}
+	if a.Is6() && !publicIPv6Prefix.Contains(a) {
+		return false
+	}
+	return !slices.ContainsFunc(nonPublicPrefixes, func(p netip.Prefix) bool { return p.Contains(a) })
+}
+
+func rejectNonPublicControl(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || !isPublicAddr(ap.Addr()) {
+		return fmt.Errorf("%w: %s", errNonPublicAddr, address)
+	}
+	return nil
+}
 
 // ConfigureGoproxyCA sets the global intermediate CA used by goproxy.
 func ConfigureGoproxyCA(ca *tls.Certificate) {
@@ -46,7 +100,14 @@ func NewTransparentProxyServer(verbose bool) *goproxy.ProxyHttpServer {
 	t.Verbose = verbose
 	// Ignore pre-existing http(s) proxy env vars.
 	t.ConnectDial = nil
+	// Timeout and KeepAlive match http.DefaultTransport.
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   rejectNonPublicControl,
+	}
 	t.Tr = &http.Transport{
+		DialContext: dialer.DialContext,
 		// Disable default insecure connection by proxy.
 		// TODO: This behavior may break clients who need to install and
 		// use custom TLS certificates. Roots could be customized on the fly to
@@ -101,6 +162,8 @@ type TransparentProxyService struct {
 
 	mx            *sync.Mutex
 	networkLog    *netlog.NetworkActivityLog
+	skipLogging   bool
+	upstreamDNS   string
 	shutdownFuncs []func(context.Context) error
 }
 
@@ -108,6 +171,7 @@ type TransparentProxyService struct {
 type TransparentProxyServiceOpts struct {
 	Policy      *policy.Policy
 	SkipLogging bool
+	UpstreamDNS string
 }
 
 // NewTransparentProxyService creates a new TransparentProxyService.
@@ -124,26 +188,30 @@ func NewTransparentProxyService(p *goproxy.ProxyHttpServer, ca *tls.Certificate,
 		networkLog = netlog.CaptureActivityLog(p, m)
 	}
 	return TransparentProxyService{
-		Proxy:      p,
-		Ca:         ca,
-		Mode:       mode,
-		Policy:     opts.Policy,
-		mx:         m,
-		networkLog: networkLog,
+		Proxy:       p,
+		Ca:          ca,
+		Mode:        mode,
+		Policy:      opts.Policy,
+		mx:          m,
+		networkLog:  networkLog,
+		skipLogging: opts.SkipLogging,
+		upstreamDNS: opts.UpstreamDNS,
 	}
 }
 
 // Shutdown attempts to gracefully shutdown all active servers.
 func (t *TransparentProxyService) Shutdown(ctx context.Context) error {
 	t.mx.Lock()
-	defer t.mx.Unlock()
-	for _, shutdown := range t.shutdownFuncs {
-		if err := shutdown(ctx); err != nil {
-			return err
+	funcs := t.shutdownFuncs
+	t.shutdownFuncs = nil
+	t.mx.Unlock()
+	var firstErr error
+	for _, shutdown := range funcs {
+		if err := shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	t.shutdownFuncs = nil
-	return nil
+	return firstErr
 }
 
 // ProxyHTTP serves an endpoint that transparently redirects HTTP connections to the proxy server.
