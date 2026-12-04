@@ -231,15 +231,12 @@ spec:
 
 type gcbContainerArgs struct {
 	rebuild.Instructions
-	BaseImage       string
-	OS              build.OS
-	PackageManager  build.PackageManagerCommands
-	UseTimewarp     bool
-	UseNetworkProxy bool
-	TimewarpURL     string
-	ProxyURL        string
-	TimewarpAuth    bool
-	ProxyAuth       bool
+	BaseImage      string
+	OS             build.OS
+	PackageManager build.PackageManagerCommands
+	UseTimewarp    bool
+	TimewarpURL    string
+	TimewarpAuth   bool
 }
 
 // gcbDockerfileTpl generates Dockerfiles for use in GCB
@@ -255,7 +252,7 @@ var gcbDockerfileTpl = template.Must(
 		textwrap.Dedent(`
 			#syntax=docker/dockerfile:1.10
 			FROM {{.BaseImage}}
-			RUN {{if or .TimewarpAuth .ProxyAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
+			RUN {{if .TimewarpAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
 			 set -eux
 			{{- if .UseTimewarp}}
 			 {{- if eq .OS "alpine"}}
@@ -396,13 +393,10 @@ var gcbStandardBuildTpl = template.Must(
 //     is the only other way out. Docker's embedded resolver forwards from this
 //     namespace (--dns points it there) and buildkit replaces it in RUN steps
 //     (its [dns] config points those there).
-//   - User setup: We use the iptables' owner module feature of redirecting
-//     traffic based on the UID of the originating process. To do so here,
-//     though, we need a user/uid that's shared across the proxy and build
-//     containers. The user namespaces are not shared between the containers so
-//     we cannot refer to the user by name from one if it's created by the
-//     other. Creating a user at the top-level, recreating it in the proxy, and
-//     using the uid in the build satisfies our constraints.
+//   - User setup: The proxy runs as a dedicated non-root system user inside
+//     the proxy container. Since user namespaces are not shared between
+//     containers, we create the user at the top level and recreate it with the
+//     same UID inside the proxy container.
 //   - Docker socket access: For the proxy to read and write to the docker
 //     socket, it needs to be part of the owning user (root) or group
 //     (host-defined "docker" group unknown within the container). Associating
@@ -423,7 +417,7 @@ var gcbProxyBuildTpl = template.Must(
 			#!/usr/bin/env bash
 			set -eux
 			echo 'Starting rebuild for {{.TargetStr}}'
-			{{- if or .ProxyAuth .TetragonSysgraphAuth}}
+			{{- if or .ProxyAuth .TimewarpAuth .TetragonSysgraphAuth}}
 			curl -H Metadata-Flavor:Google http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/{{.ServiceAccountEmail}}/token | sed -nE 's/.*"access_token": *"([^"]+)".*/\1/p' > /tmp/token
 			(printf "Authorization: Bearer "; cat /tmp/token) > /tmp/auth_header
 			{{- end}}
@@ -459,7 +453,6 @@ var gcbProxyBuildTpl = template.Must(
 			docker exec --privileged build /bin/sh -euxc '
 				iptables -t nat -A OUTPUT -p tcp --dport {{.HTTPPort}} -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport {{.TLSPort}} -j ACCEPT
-				iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner '$uid' -j ACCEPT
 				iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':{{.HTTPPort}}
 				iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':{{.TLSPort}}
 				iptables -A OUTPUT -o lo -j ACCEPT
@@ -484,11 +477,10 @@ var gcbProxyBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- else}}
 			SYSGRAPH_PID=0
-			PROXY_PID=0
 			{{- end}}
+			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
@@ -601,22 +593,15 @@ func (p *Planner) generateDockerfile(instructions rebuild.Instructions, input re
 	if err != nil {
 		return "", errors.Wrap(err, "failed to process timewarp URL")
 	}
-	proxyURL, proxyAuth, err := p.getToolURL(build.ProxyTool, opts)
-	if err != nil {
-		return "", errors.Wrap(err, "failed to process proxy URL")
-	}
 	// Create template args using converted URLs and prebuild config
 	args := gcbContainerArgs{
-		Instructions:    instructions,
-		BaseImage:       baseImage,
-		OS:              os,
-		PackageManager:  pkgMgr,
-		UseTimewarp:     opts.UseTimewarp,
-		UseNetworkProxy: opts.UseNetworkProxy,
-		TimewarpURL:     timewarpURL,
-		ProxyURL:        proxyURL,
-		TimewarpAuth:    timewarpAuth,
-		ProxyAuth:       proxyAuth,
+		Instructions:   instructions,
+		BaseImage:      baseImage,
+		OS:             os,
+		PackageManager: pkgMgr,
+		UseTimewarp:    opts.UseTimewarp,
+		TimewarpURL:    timewarpURL,
+		TimewarpAuth:   timewarpAuth,
 	}
 	var buf bytes.Buffer
 	if err := gcbDockerfileTpl.Execute(&buf, args); err != nil {
