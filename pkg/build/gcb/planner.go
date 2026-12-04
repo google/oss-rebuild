@@ -231,15 +231,12 @@ spec:
 
 type gcbContainerArgs struct {
 	rebuild.Instructions
-	BaseImage       string
-	OS              build.OS
-	PackageManager  build.PackageManagerCommands
-	UseTimewarp     bool
-	UseNetworkProxy bool
-	TimewarpURL     string
-	ProxyURL        string
-	TimewarpAuth    bool
-	ProxyAuth       bool
+	BaseImage      string
+	OS             build.OS
+	PackageManager build.PackageManagerCommands
+	UseTimewarp    bool
+	TimewarpURL    string
+	TimewarpAuth   bool
 }
 
 // gcbDockerfileTpl generates Dockerfiles for use in GCB
@@ -255,7 +252,7 @@ var gcbDockerfileTpl = template.Must(
 		textwrap.Dedent(`
 			#syntax=docker/dockerfile:1.10
 			FROM {{.BaseImage}}
-			RUN {{if or .TimewarpAuth .ProxyAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
+			RUN {{if .TimewarpAuth}}--mount=type=secret,id=auth_header {{end}}sed 's/^ //' <<'EOF' | sh
 			 set -eux
 			{{- if .UseTimewarp}}
 			 {{- if eq .OS "alpine"}}
@@ -423,7 +420,7 @@ var gcbProxyBuildTpl = template.Must(
 			#!/usr/bin/env bash
 			set -eux
 			echo 'Starting rebuild for {{.TargetStr}}'
-			{{- if or .ProxyAuth .TetragonSysgraphAuth}}
+			{{- if or .ProxyAuth .TimewarpAuth .TetragonSysgraphAuth}}
 			curl -H Metadata-Flavor:Google http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/{{.ServiceAccountEmail}}/token | sed -nE 's/.*"access_token": *"([^"]+)".*/\1/p' > /tmp/token
 			(printf "Authorization: Bearer "; cat /tmp/token) > /tmp/auth_header
 			{{- end}}
@@ -484,11 +481,10 @@ var gcbProxyBuildTpl = template.Must(
 			docker run --name=sysgraph --detach --cpu-shares=5120 -v=/workspace/:/workspace/ docker.io/library/alpine:3.21 /workspace/tetragon_sysgraph -server unix:///workspace/tetragon/tetragon.sock -output /workspace/sysgraph.zip
 			docker logs --follow sysgraph &
 			SYSGRAPH_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' sysgraph)
-			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- else}}
 			SYSGRAPH_PID=0
-			PROXY_PID=0
 			{{- end}}
+			PROXY_PID=$(docker inspect -f '{{printf "%s" "{{.State.Pid}}"}}' proxy)
 			{{- range $i, $policy := .SyscallPolicies}}
 			cat > /workspace/tetragon/policy_{{$i}}.yaml <<EOPOLICY
 			{{$policy}}EOPOLICY
@@ -601,22 +597,15 @@ func (p *Planner) generateDockerfile(instructions rebuild.Instructions, input re
 	if err != nil {
 		return "", errors.Wrap(err, "failed to process timewarp URL")
 	}
-	proxyURL, proxyAuth, err := p.getToolURL(build.ProxyTool, opts)
-	if err != nil {
-		return "", errors.Wrap(err, "failed to process proxy URL")
-	}
 	// Create template args using converted URLs and prebuild config
 	args := gcbContainerArgs{
-		Instructions:    instructions,
-		BaseImage:       baseImage,
-		OS:              os,
-		PackageManager:  pkgMgr,
-		UseTimewarp:     opts.UseTimewarp,
-		UseNetworkProxy: opts.UseNetworkProxy,
-		TimewarpURL:     timewarpURL,
-		ProxyURL:        proxyURL,
-		TimewarpAuth:    timewarpAuth,
-		ProxyAuth:       proxyAuth,
+		Instructions:   instructions,
+		BaseImage:      baseImage,
+		OS:             os,
+		PackageManager: pkgMgr,
+		UseTimewarp:    opts.UseTimewarp,
+		TimewarpURL:    timewarpURL,
+		TimewarpAuth:   timewarpAuth,
 	}
 	var buf bytes.Buffer
 	if err := gcbDockerfileTpl.Execute(&buf, args); err != nil {
