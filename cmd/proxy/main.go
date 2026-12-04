@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -22,12 +23,14 @@ import (
 )
 
 var (
-	verbose       = flag.Bool("verbose", true, "whether to output log events for each request")
-	httpProxyAddr = flag.String("http_addr", "localhost:3128", "address for HTTP proxy")
-	tlsProxyAddr  = flag.String("tls_addr", "localhost:3129", "address for TLS proxy")
-	ctrlAddr      = flag.String("ctrl_addr", "localhost:3127", "address for administrative endpoint")
-	dockerAddr    = flag.String("docker_addr", "", "address for docker proxy endpoint in the format host:port or tcp://host:port for tcp, or unix:///file for unix domain sockets.")
-	// TODO: Add support for tcp sockets.
+	verbose                    = flag.Bool("verbose", true, "whether to output log events for each request")
+	httpProxyAddr              = flag.String("http_addr", "localhost:3128", "address for HTTP proxy")
+	tlsProxyAddr               = flag.String("tls_addr", "localhost:3129", "address for TLS proxy")
+	dnsProxyAddr               = flag.String("dns_addr", "", "if provided, address for UDP/TCP DNS proxy")
+	dnsUpstream                = flag.String("dns_upstream", "", "if provided, upstream DNS server host:port (defaults to 8.8.8.8:53)")
+	ctrlAddr                   = flag.String("ctrl_addr", "localhost:3127", "address for administrative endpoint")
+	dockerAddr                 = flag.String("docker_addr", "", "address for docker proxy endpoint in the format host:port or tcp://host:port for tcp, or unix:///file for unix domain sockets.")
+	dockerHost                 = flag.String("docker_host", "", "if provided, docker endpoint URL to proxy (unix://, tcp://, http://, https://), overriding -docker_socket")
 	dockerSocket               = flag.String("docker_socket", "/var/run/docker.sock", "path to the docker socket")
 	dockerNetwork              = flag.String("docker_network", "", "if provided, the docker network to use for all proxied containers")
 	dockerEnvVars              = flag.String("docker_env_vars", "", "comma-separated key-value pair env vars to patch into containers")
@@ -65,7 +68,8 @@ func main() {
 		}
 	}
 	proxyService := proxy.NewTransparentProxyService(p, ca, proxy.PolicyMode(*policyMode), proxy.TransparentProxyServiceOpts{
-		Policy: &pl,
+		Policy:      &pl,
+		UpstreamDNS: *dnsUpstream,
 	})
 	proxyService.Proxy.OnRequest().DoFunc(proxyService.ApplyNetworkPolicy)
 	// Administrative endpoint.
@@ -73,6 +77,9 @@ func main() {
 	// Start proxy server endpoints.
 	go proxyService.ProxyTLS(*tlsProxyAddr)
 	go proxyService.ProxyHTTP(*httpProxyAddr)
+	if *dnsProxyAddr != "" {
+		go proxyService.ProxyDNS(*dnsProxyAddr)
+	}
 	if len(*dockerAddr) > 0 {
 		var envVars, truststoreEnvVars []string
 		if *dockerEnvVars != "" {
@@ -99,7 +106,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("creating docker patcher: %v", err)
 		}
-		go ctp.Proxy(*dockerAddr, *dockerSocket)
+		go ctp.Proxy(*dockerAddr, cmp.Or(*dockerHost, *dockerSocket))
 	}
 
 	sigChan := make(chan os.Signal, 1)
