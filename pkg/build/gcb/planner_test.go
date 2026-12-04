@@ -547,6 +547,107 @@ WORKDIR "/src"
 ENTRYPOINT ["/bin/sh","/build"]
 `,
 		},
+		{
+			name: "Proxy Debian",
+			input: rebuild.Input{
+				Target: rebuild.Target{},
+				Strategy: &rebuild.ManualStrategy{
+					Location: rebuild.Location{Repo: "github.com/example", Ref: "main", Dir: "src"},
+					Requires: rebuild.RequiredEnv{
+						SystemDeps: []string{"git", "make"},
+					},
+					Deps:       "make deps ...",
+					Build:      "make build ...",
+					OutputPath: "output/foo.tgz",
+				},
+			},
+			opts: build.PlanOptions{
+				UseTimewarp:     false,
+				UseNetworkProxy: true,
+				Resources: build.Resources{
+					BaseImageConfig: debianBaseImageConfig,
+				},
+			},
+			expected: `#syntax=docker/dockerfile:1.10
+FROM docker.io/library/debian:stable-20251103-slim
+RUN --mount=type=bind,from=certs,dst=/var/cache/proxy --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ mkdir -p /usr/local/share/ca-certificates && cp /var/cache/proxy/proxy.crt /usr/local/share/ca-certificates/proxy.crt
+ [ ! -f /etc/ssl/certs/ca-certificates.crt ] || cat /var/cache/proxy/proxy.crt >> /etc/ssl/certs/ca-certificates.crt
+ apt update
+ apt install -y git make
+EOF
+RUN --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ mkdir /src && cd /src
+ git clone github.com/example .
+ git checkout --force 'main'
+EOF
+RUN --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ cd /src
+ make deps ...
+EOF
+RUN sed 's/^ //' <<'EOF' >/build
+ set -eux
+ make build ...
+ mkdir /out && cp /src/output/foo.tgz /out/
+EOF
+WORKDIR "/src"
+ENTRYPOINT ["/bin/sh","/build"]
+`,
+		},
+		{
+			name: "Proxy CentOS",
+			input: rebuild.Input{
+				Target: rebuild.Target{},
+				Strategy: &rebuild.ManualStrategy{
+					Location: rebuild.Location{Repo: "github.com/example", Ref: "main", Dir: "src"},
+					Requires: rebuild.RequiredEnv{
+						SystemDeps: []string{"git", "make"},
+					},
+					Deps:       "make deps ...",
+					Build:      "make build ...",
+					OutputPath: "output/foo.tgz",
+				},
+			},
+			opts: build.PlanOptions{
+				UseTimewarp:     false,
+				UseNetworkProxy: true,
+				Resources: build.Resources{
+					BaseImageConfig: build.BaseImageConfig{
+						Default: "quay.io/pypa/manylinux_2_28_x86_64",
+					},
+				},
+			},
+			expected: `#syntax=docker/dockerfile:1.10
+FROM quay.io/pypa/manylinux_2_28_x86_64
+RUN --mount=type=bind,from=certs,dst=/var/cache/proxy --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ mkdir -p /etc/pki/ca-trust/source/anchors && cp /var/cache/proxy/proxy.crt /etc/pki/ca-trust/source/anchors/proxy.crt
+ [ ! -f /etc/pki/tls/cert.pem ] || cat /var/cache/proxy/proxy.crt >> /etc/pki/tls/cert.pem
+ yum install -y git make
+EOF
+RUN --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ mkdir /src && cd /src
+ git clone github.com/example .
+ git checkout --force 'main'
+EOF
+RUN --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE sed 's/^ //' <<'EOF' | sh
+ set -eux
+ cd /src
+ make deps ...
+EOF
+RUN sed 's/^ //' <<'EOF' >/build
+ set -eux
+ make build ...
+ mkdir /out && cp /src/output/foo.tgz /out/
+EOF
+WORKDIR "/src"
+ENTRYPOINT ["/bin/sh","/build"]
+`,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -936,37 +1037,56 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker network create proxynet
 					useradd --system proxyu
 					uid=$(id -u proxyu)
-					docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
+					dnsIP=$(getent ahostsv4 169.254.169.254)
+					dnsIP=${dnsIP%% *}
+					mkdir -p /workspace/proxy_sock
+					docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
 						useradd --system --non-unique --uid '$uid' proxyu
 						chown proxyu /workspace/proxy
+						chown proxyu /workspace/proxy_sock
 						chown proxyu /var/run/docker.sock
 						su - proxyu -c "/workspace/proxy \
 							-verbose=true \
 							-http_addr=:3128 \
 							-tls_addr=:3129 \
+							-dns_addr=:3153 \
+							-dns_upstream='$dnsIP':53 \
 							-ctrl_addr=:3127 \
-							-docker_addr=:3130 \
+							-docker_addr=unix:///workspace/proxy_sock/docker.sock \
 							-docker_socket=/var/run/docker.sock \
 							-docker_truststore_env_vars=PIP_CERT,CURL_CA_BUNDLE,NODE_EXTRA_CA_CERTS,CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE,NIX_SSL_CERT_FILE,SSL_CERT_FILE \
 							-docker_network=container:build \
 							-docker_java_truststore=true"
 					'
 					proxyIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' proxy)
-					dnsIP=$(getent ahostsv4 169.254.169.254)
-					dnsIP=${dnsIP%% *}
 					docker network connect cloudbuild proxy
-					docker run --detach --name=build --network=proxynet --dns="$dnsIP" --entrypoint=/bin/sh gcr.io/cloud-builders/docker -c 'sleep infinity'
+					docker run --detach --name=build --network=proxynet --dns="$proxyIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh gcr.io/cloud-builders/docker -c 'sleep infinity'
 					docker exec --privileged build /bin/sh -euxc '
+						mkdir -p /var/cache/proxy
+						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
+						echo "nameserver '$proxyIP'" > /etc/resolv.conf
+						iptables -t nat -A OUTPUT -o lo -j RETURN
 						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
 						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
-						iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner '$uid' -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p tcp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination '$proxyIP':3153
+						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -P OUTPUT DROP
+						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
-						iptables -A OUTPUT -d '$proxyIP' -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p udp --dport 53 -j ACCEPT
-						iptables -A OUTPUT -d '$dnsIP' -p tcp --dport 53 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3129 -j ACCEPT
+						iptables -A OUTPUT -p udp -d '$proxyIP' --dport 3153 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3153 -j ACCEPT
 						iptables -A OUTPUT -j REJECT
+						if ip6tables -L OUTPUT >/dev/null 2>&1; then
+							ip6tables -P OUTPUT DROP
+							ip6tables -A OUTPUT -o lo -j ACCEPT
+							ip6tables -A OUTPUT -j REJECT
+						fi
 					'
 					mkdir -p /workspace/tetragon/
 					export TID=$(docker run --name=tetragon --detach --pid=host --cgroupns=host --privileged -v=/workspace/tetragon/:/workspace/tetragon/ -v=/sys/kernel/btf/vmlinux:/var/lib/tetragon/btf quay.io/cilium/tetragon:v1.4.1 /usr/bin/tetragon --tracing-policy-dir=/workspace/tetragon/ --server-address=unix:///workspace/tetragon/tetragon.sock --rb-size=10M --rb-queue-size=10M --event-queue-size=10000000)
@@ -979,22 +1099,115 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					SYSGRAPH_PID=$(docker inspect -f '{{.State.Pid}}' sysgraph)
 					PROXY_PID=$(docker inspect -f '{{.State.Pid}}' proxy)
 					`)[1:] + policyBlock() + textwrap.Dedent(`
-					cat <<'EOS' | sed "s|^RUN|RUN --mount=type=bind,from=certs,dst=/etc/ssl/certs --mount=type=secret,id=PROXYCERT,env=PIP_CERT --mount=type=secret,id=PROXYCERT,env=CURL_CA_BUNDLE --mount=type=secret,id=PROXYCERT,env=NODE_EXTRA_CA_CERTS --mount=type=secret,id=PROXYCERT,env=CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE --mount=type=secret,id=PROXYCERT,env=NIX_SSL_CERT_FILE --mount=type=secret,id=PROXYCERT,env=SSL_CERT_FILE|" > /Dockerfile
+					cat <<'EOS' > /Dockerfile
 					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
 
 					docker cp /Dockerfile build:/Dockerfile
 					docker exec build /bin/sh -euxc '
-						curl http://proxy:3127/cert | tee /etc/ssl/certs/proxy.crt >> /etc/ssl/certs/ca-certificates.crt
-						export DOCKER_HOST=tcp://proxy:3130 PROXYCERT=/etc/ssl/certs/proxy.crt
-						printf "[dns]\nnameservers = [\"%s\"]\n" '$dnsIP' > /buildkitd.toml
+						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt
+						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
 						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
-						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/etc/ssl/certs --secret id=PROXYCERT --load --tag=img -
+						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --load --tag=img -
 						docker run --name=container img
 					'
 					echo '=== Build finished, signaling sysgraph to drain ==='
 					docker kill -s USR1 sysgraph || true
 					docker wait sysgraph || true
 					docker stop -t 5 tetragon
+					curl http://proxy:3127/summary > /workspace/netlog.json
+					`)[1:]
+			},
+		},
+		{
+			name: "Proxy with TimewarpAuth only",
+			opts: build.PlanOptions{
+				UseTimewarp:     true,
+				UseNetworkProxy: true,
+				Resources: build.Resources{
+					BaseImageConfig: baseImageConfig,
+					AssetStore:      rebuild.NewFilesystemAssetStore(memfs.New()),
+					ToolURLs: map[build.ToolType]string{
+						build.TimewarpTool: "https://private.storage.googleapis.com/bucket/timewarp",
+						build.ProxyTool:    proxyURL,
+					},
+					ToolAuthRequired: []string{"https://private.storage.googleapis.com/"},
+				},
+			},
+			want: func(dockerfile string) string {
+				return textwrap.Dedent(`
+					#!/usr/bin/env bash
+					set -eux
+					echo 'Starting rebuild for {Ecosystem:npm Package:test-package Version:1.0.0 Artifact:test-package-1.0.0.tgz}'
+					curl -H Metadata-Flavor:Google http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/test@test.iam.gserviceaccount.com/token | sed -nE 's/.*"access_token": *"([^"]+)".*/\1/p' > /tmp/token
+					(printf "Authorization: Bearer "; cat /tmp/token) > /tmp/auth_header
+					curl -f https://storage.googleapis.com/bucket/proxy > proxy
+					chmod +x proxy
+					docker network create proxynet
+					useradd --system proxyu
+					uid=$(id -u proxyu)
+					dnsIP=$(getent ahostsv4 169.254.169.254)
+					dnsIP=${dnsIP%% *}
+					mkdir -p /workspace/proxy_sock
+					docker run --detach --name=proxy --network=proxynet --privileged -v=/workspace/proxy:/workspace/proxy -v=/workspace/proxy_sock:/workspace/proxy_sock -v=/var/run/docker.sock:/var/run/docker.sock --entrypoint /bin/sh gcr.io/cloud-builders/docker -euxc '
+						useradd --system --non-unique --uid '$uid' proxyu
+						chown proxyu /workspace/proxy
+						chown proxyu /workspace/proxy_sock
+						chown proxyu /var/run/docker.sock
+						su - proxyu -c "/workspace/proxy \
+							-verbose=true \
+							-http_addr=:3128 \
+							-tls_addr=:3129 \
+							-dns_addr=:3153 \
+							-dns_upstream='$dnsIP':53 \
+							-ctrl_addr=:3127 \
+							-docker_addr=unix:///workspace/proxy_sock/docker.sock \
+							-docker_socket=/var/run/docker.sock \
+							-docker_truststore_env_vars=PIP_CERT,CURL_CA_BUNDLE,NODE_EXTRA_CA_CERTS,CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE,NIX_SSL_CERT_FILE,SSL_CERT_FILE \
+							-docker_network=container:build \
+							-docker_java_truststore=true"
+					'
+					proxyIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' proxy)
+					docker network connect cloudbuild proxy
+					(printf 'HEADER='; cat /tmp/auth_header) > /tmp/envfile
+					docker run --detach --name=build --network=proxynet --dns="$proxyIP" -v=/workspace/proxy_sock:/workspace/proxy_sock --entrypoint=/bin/sh --env-file /tmp/envfile gcr.io/cloud-builders/docker -c 'sleep infinity'
+					docker exec --privileged build /bin/sh -euxc '
+						mkdir -p /var/cache/proxy
+						curl -f --retry 5 --retry-connrefused http://proxy:3127/cert > /var/cache/proxy/proxy.crt
+						echo "nameserver '$proxyIP'" > /etc/resolv.conf
+						iptables -t nat -A OUTPUT -o lo -j RETURN
+						iptables -t nat -A OUTPUT -p tcp --dport 3128 -j ACCEPT
+						iptables -t nat -A OUTPUT -p tcp --dport 3129 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p tcp --dport 3153 -j ACCEPT
+						iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination '$proxyIP':3153
+						iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination '$proxyIP':3153
+						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
+						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
+						iptables -P OUTPUT DROP
+						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
+						iptables -A OUTPUT -o lo -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3129 -j ACCEPT
+						iptables -A OUTPUT -p udp -d '$proxyIP' --dport 3153 -j ACCEPT
+						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3153 -j ACCEPT
+						iptables -A OUTPUT -j REJECT
+						if ip6tables -L OUTPUT >/dev/null 2>&1; then
+							ip6tables -P OUTPUT DROP
+							ip6tables -A OUTPUT -o lo -j ACCEPT
+							ip6tables -A OUTPUT -j REJECT
+						fi
+					'
+					cat <<'EOS' > /Dockerfile
+					`)[1:] + dockerfile + "\nEOS" + textwrap.Dedent(`
+
+					docker cp /Dockerfile build:/Dockerfile
+					docker exec build /bin/sh -euxc '
+						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt HEADER
+						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
+						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
+						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --secret id=auth_header,env=HEADER --load --tag=img -
+						docker run --name=container img
+					'
 					curl http://proxy:3127/summary > /workspace/netlog.json
 					`)[1:]
 			},
@@ -1259,7 +1472,7 @@ func TestGCBPlannerProxyDNSServer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := NewPlanner(PlannerConfig{DNSServer: tc.config})
-			script, err := p.generateProxyBuildScript(rebuild.Target{Ecosystem: rebuild.NPM, Package: "p", Version: "1", Artifact: "p.tgz"}, "FROM alpine", rebuild.RequiredEnv{}, build.PlanOptions{UseNetworkProxy: true})
+			script, err := p.generateProxyBuildScript(rebuild.Target{Ecosystem: rebuild.NPM, Package: "p", Version: "1", Artifact: "p.tgz"}, "FROM alpine", rebuild.RequiredEnv{}, build.Alpine, build.PlanOptions{UseNetworkProxy: true})
 			if err != nil {
 				t.Fatalf("generateProxyBuildScript: %v", err)
 			}
