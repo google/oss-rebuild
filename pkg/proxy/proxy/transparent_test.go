@@ -9,13 +9,16 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,5 +488,83 @@ func TestRejectUnhandledConnectPort(t *testing.T) {
 				t.Fatalf("CONNECT %s = %d, want 200 OK", tc.target, resp.StatusCode)
 			}
 		})
+	}
+}
+
+func TestIsPublicAddr(t *testing.T) {
+	tests := []struct {
+		name string
+		addr string
+		want bool
+	}{
+		{name: "LoopbackIPv4", addr: "127.0.0.1", want: false},
+		{name: "LoopbackIPv6", addr: "::1", want: false},
+		{name: "UnspecifiedIPv4", addr: "0.0.0.0", want: false},
+		{name: "ThisNetworkIPv4", addr: "0.0.0.1", want: false},
+		{name: "UnspecifiedIPv6", addr: "::", want: false},
+		{name: "MetadataLinkLocal", addr: "169.254.169.254", want: false},
+		{name: "LinkLocalIPv6", addr: "fe80::1", want: false},
+		{name: "ZonedLinkLocalIPv6", addr: "fe80::1%eth0", want: false},
+		{name: "ZonedMappedPublic", addr: "::ffff:8.8.8.8%eth0", want: false},
+		{name: "Private10", addr: "10.0.0.1", want: false},
+		{name: "Private172", addr: "172.18.0.2", want: false},
+		{name: "Private192", addr: "192.168.10.2", want: false},
+		{name: "UniqueLocalIPv6", addr: "fc00::1", want: false},
+		{name: "CGNAT", addr: "100.64.0.1", want: false},
+		{name: "Benchmarking", addr: "198.18.0.1", want: false},
+		{name: "TestNet1", addr: "192.0.2.1", want: false},
+		{name: "MulticastIPv4", addr: "224.0.0.1", want: false},
+		{name: "ReservedIPv4", addr: "240.0.0.1", want: false},
+		{name: "MappedMetadata", addr: "::ffff:169.254.169.254", want: false},
+		{name: "MappedPrivate", addr: "::ffff:10.0.0.1", want: false},
+		{name: "NAT64Metadata", addr: "64:ff9b::169.254.169.254", want: false},
+		{name: "SixToFourPrivate", addr: "2002:a00:1::1", want: false},
+		{name: "Teredo", addr: "2001:0:4136:e378:8000:63bf:3fff:fdd2", want: false},
+		{name: "DocIPv6", addr: "2001:db8::1", want: false},
+		{name: "DocIPv6RFC9637", addr: "3fff::1", want: false},
+		{name: "PublicIPv4", addr: "8.8.8.8", want: true},
+		{name: "PublicIPv4Example", addr: "93.184.216.34", want: true},
+		{name: "MappedPublicIPv4", addr: "::ffff:8.8.8.8", want: true},
+		{name: "PublicIPv6Cloudflare", addr: "2606:4700:4700::1111", want: true},
+		{name: "PublicIPv6Google", addr: "2001:4860:4860::8888", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPublicAddr(netip.MustParseAddr(tc.addr)); got != tc.want {
+				t.Errorf("isPublicAddr(%q) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRejectNonPublicDial(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	proxySrv := NewTransparentProxyServer(false)
+	for _, tc := range []struct {
+		name   string
+		rawURL string
+	}{
+		{name: "LiveLoopbackServer", rawURL: srv.URL + "/policy"},
+		{name: "MetadataIPv4", rawURL: "http://169.254.169.254/computeMetadata/v1/"},
+		{name: "MappedMetadataIPv6", rawURL: "http://[::ffff:169.254.169.254]/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, tc.rawURL, nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", tc.rawURL, err)
+			}
+			_, err = proxySrv.Tr.RoundTrip(req)
+			if !errors.Is(err, errNonPublicAddr) {
+				t.Errorf("RoundTrip(%q) err = %v, want %v", tc.rawURL, err, errNonPublicAddr)
+			}
+		})
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("loopback server received %d requests, want 0", got)
 	}
 }
