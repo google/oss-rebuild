@@ -7,6 +7,8 @@ import (
 	"context"
 	"math"
 	"net"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,15 +37,40 @@ func listenUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
 	return nil, nil
 }
 
+type fakeDNSOpts struct {
+	answerIP    [4]byte
+	truncateUDP bool
+}
+
+type fakeDNS struct {
+	addr    string
+	hits    atomic.Int32
+	tcpHits atomic.Int32
+	mu      sync.Mutex
+	names   []string
+}
+
+func (f *fakeDNS) queries() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.names)
+}
+
 func startFakeUpstreamDNS(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	f := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{93, 184, 216, 34}})
+	return f.addr, &f.hits
+}
+
+func startFakeDNS(t *testing.T, opts fakeDNSOpts) *fakeDNS {
 	t.Helper()
 	udpConn, tcpLn := listenUDPAndTCP(t)
 	t.Cleanup(func() {
 		udpConn.Close()
 		tcpLn.Close()
 	})
-	var hits atomic.Int32
-	makeResp := func(raw []byte) []byte {
+	f := &fakeDNS{addr: tcpLn.Addr().String()}
+	makeResp := func(raw []byte, truncate bool) []byte {
 		var p dnsmessage.Parser
 		hdr, err := p.Start(raw)
 		if err != nil {
@@ -53,26 +80,33 @@ func startFakeUpstreamDNS(t *testing.T) (string, *atomic.Int32) {
 		if err != nil || len(questions) == 0 {
 			return nil
 		}
-		hits.Add(1)
-		out, _ := (&dnsmessage.Message{
+		f.hits.Add(1)
+		f.mu.Lock()
+		f.names = append(f.names, questions[0].Name.String())
+		f.mu.Unlock()
+		msg := &dnsmessage.Message{
 			Header: dnsmessage.Header{
 				ID:                 hdr.ID,
 				Response:           true,
+				Truncated:          truncate,
 				RecursionDesired:   hdr.RecursionDesired,
 				RecursionAvailable: true,
 				RCode:              dnsmessage.RCodeSuccess,
 			},
 			Questions: questions,
-			Answers: []dnsmessage.Resource{{
+		}
+		if !truncate && questions[0].Type == dnsmessage.TypeA {
+			msg.Answers = []dnsmessage.Resource{{
 				Header: dnsmessage.ResourceHeader{
 					Name:  questions[0].Name,
 					Type:  dnsmessage.TypeA,
 					Class: dnsmessage.ClassINET,
 					TTL:   60,
 				},
-				Body: &dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
-			}},
-		}).Pack()
+				Body: &dnsmessage.AResource{A: opts.answerIP},
+			}}
+		}
+		out, _ := msg.Pack()
 		return out
 	}
 	go func() {
@@ -82,7 +116,7 @@ func startFakeUpstreamDNS(t *testing.T) (string, *atomic.Int32) {
 			if err != nil {
 				return
 			}
-			if resp := makeResp(buf[:n]); resp != nil {
+			if resp := makeResp(buf[:n], opts.truncateUDP); resp != nil {
 				_, _ = udpConn.WriteTo(resp, addr)
 			}
 		}
@@ -99,13 +133,14 @@ func startFakeUpstreamDNS(t *testing.T) (string, *atomic.Int32) {
 				if err != nil {
 					return
 				}
-				if resp := makeResp(raw); resp != nil {
+				f.tcpHits.Add(1)
+				if resp := makeResp(raw, false); resp != nil {
 					_ = writeDNSFrame(c, resp)
 				}
 			}(c)
 		}
 	}()
-	return tcpLn.Addr().String(), &hits
+	return f
 }
 
 func startTestDNSProxy(t *testing.T, svc *TransparentProxyService) (string, string) {
