@@ -31,12 +31,14 @@ import (
 	"github.com/google/oss-rebuild/pkg/proxy/policy"
 )
 
-// TLS port to which proxied TLS traffic should be redirected.
-// Used to enable customization during testing.
-var tlsPort = "443"
+const (
+	httpPort = "80"
+	tlsPort  = "443"
+)
 
 var (
 	errNonPublicAddr = errors.New("dialing non-public address is forbidden")
+	errForbiddenPort = errors.New("dialing non-HTTP(S) port is forbidden")
 	// RFC 4291 section 2.5.4: global unicast IPv6 addresses are allocated from 2000::/3.
 	publicIPv6Prefix = netip.MustParsePrefix("2000::/3")
 	// IANA special-purpose prefixes excluded from public internet egress (RFC 6890).
@@ -97,10 +99,11 @@ func newUpstreamResolver(upstreamDNS string) *net.Resolver {
 }
 
 // newOutboundDialContext returns a DialContext that restricts outbound dials to
-// public addresses and aligns DNS resolution with ProxyDNS:
+// public HTTP(S) endpoints and aligns DNS resolution with ProxyDNS:
 //   - IP literals bypass DNS and are checked against the public address policy.
 //   - Localhost, internal, and malformed trailing-dot hostnames are rejected without querying DNS.
 //   - External hostnames are rooted to skip /etc/resolv.conf search domains.
+//   - Non-HTTP(S) ports are rejected without querying DNS.
 //   - Lookups use the provided resolver rather than a public fallback.
 func newOutboundDialContext(resolver *net.Resolver) func(context.Context, string, string) (net.Conn, error) {
 	// Timeout and KeepAlive match http.DefaultTransport.
@@ -112,7 +115,11 @@ func newOutboundDialContext(resolver *net.Resolver) func(context.Context, string
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if host, port, err := net.SplitHostPort(addr); err == nil {
-			if _, err := netip.ParseAddr(host); err != nil {
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if !isPublicAddr(ip) {
+					return nil, errNonPublicAddr
+				}
+			} else {
 				h := strings.TrimSuffix(strings.ToLower(host), ".")
 				if isLocalhostDNSName(h) {
 					return nil, errNonPublicAddr
@@ -122,6 +129,9 @@ func newOutboundDialContext(resolver *net.Resolver) func(context.Context, string
 				}
 				// Root the hostname so Go's resolver skips /etc/resolv.conf search domains.
 				addr = net.JoinHostPort(h+".", port)
+			}
+			if port != httpPort && port != tlsPort {
+				return nil, errForbiddenPort
 			}
 		}
 		c, err := dialer.DialContext(ctx, network, addr)

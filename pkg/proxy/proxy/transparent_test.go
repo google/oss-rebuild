@@ -578,6 +578,85 @@ func TestRejectNonPublicDial(t *testing.T) {
 	}
 }
 
+func TestRejectDisallowedPort(t *testing.T) {
+	upstream := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{10, 0, 0, 1}})
+	svc := NewTransparentProxyService(NewTransparentProxyServer(false), nil, DisabledMode, TransparentProxyServiceOpts{
+		SkipLogging: true,
+		UpstreamDNS: upstream.addr,
+	})
+	for _, tc := range []struct {
+		name   string
+		rawURL string
+	}{
+		{name: "PublicIPv4SSH", rawURL: "http://93.184.216.34:22/"},
+		{name: "PublicIPv6SSH", rawURL: "http://[2606:4700:4700::1111]:22/"},
+		{name: "HostnameAltHTTP", rawURL: "http://example.com:8080/"},
+		{name: "HostnameAltHTTPS", rawURL: "https://example.com:8443/"},
+		{name: "HostnameDNS", rawURL: "http://example.com:53/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, tc.rawURL, nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", tc.rawURL, err)
+			}
+			_, err = svc.Proxy.Tr.RoundTrip(req)
+			if !errors.Is(err, errForbiddenPort) {
+				t.Errorf("RoundTrip(%q) err = %v, want %v", tc.rawURL, err, errForbiddenPort)
+			}
+		})
+	}
+	if got := upstream.queries(); len(got) != 0 {
+		t.Errorf("upstream DNS received unexpected queries for disallowed ports: %v", got)
+	}
+	t.Run("TransparentAndExplicitProxyRejectHostPort", func(t *testing.T) {
+		srv := httptest.NewServer(svc.Proxy)
+		defer srv.Close()
+		for _, tc := range []struct {
+			name   string
+			rawReq string
+		}{
+			{name: "TransparentHostHeader", rawReq: "GET / HTTP/1.1\r\nHost: 93.184.216.34:22\r\nConnection: close\r\n\r\n"},
+			{name: "ExplicitProxyURL", rawReq: "GET http://93.184.216.34:22/ HTTP/1.1\r\nHost: 93.184.216.34:22\r\nConnection: close\r\n\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, err := net.Dial("tcp", srv.Listener.Addr().String())
+				if err != nil {
+					t.Fatalf("Dial: %v", err)
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				if _, err := io.WriteString(c, tc.rawReq); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusInternalServerError {
+					t.Errorf("status = %d, want 500 (body=%q)", resp.StatusCode, body)
+				}
+				if !strings.Contains(string(body), errForbiddenPort.Error()) {
+					t.Errorf("body = %q, want substring %q", body, errForbiddenPort.Error())
+				}
+			})
+		}
+	})
+	t.Run("AllowedPortsReachDialer", func(t *testing.T) {
+		for _, rawURL := range []string{"http://example.com:80/", "https://example.com:443/"} {
+			req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", rawURL, err)
+			}
+			_, err = svc.Proxy.Tr.RoundTrip(req)
+			if !errors.Is(err, errNonPublicAddr) {
+				t.Errorf("RoundTrip(%q) err = %v, want %v", rawURL, err, errNonPublicAddr)
+			}
+		}
+	})
+}
+
 func TestOutboundDNS(t *testing.T) {
 	t.Run("InternalAndLocalhostBlockedBeforeUpstream", func(t *testing.T) {
 		upstream := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{10, 0, 0, 1}})
