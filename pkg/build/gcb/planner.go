@@ -481,6 +481,7 @@ var gcbProxyBuildTpl = template.Must(
 			docker exec --privileged build /bin/sh -euxc '
 				mkdir -p /var/cache/proxy
 				curl -f --retry 5 --retry-connrefused http://proxy:{{.CtrlPort}}/cert > /var/cache/proxy/proxy.crt
+				cat /var/cache/proxy/proxy.crt >> /etc/ssl/certs/ca-certificates.crt
 				echo "nameserver '$proxyIP'" > /etc/resolv.conf
 				iptables -t nat -A OUTPUT -o lo -j RETURN
 				iptables -t nat -A OUTPUT -p tcp --dport {{.HTTPPort}} -j ACCEPT
