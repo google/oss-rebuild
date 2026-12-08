@@ -384,12 +384,18 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 				return
 			}
 		} else {
-			f.Contents = append(f.Contents[:], bazelRCBytes...)
-			err = dfs.WriteFile(f)
+			old := *f
+			f.Contents = slices.Concat(old.Contents, bazelRCBytes)
+			p, err := newPatch(&old, f)
 			if err != nil {
+				log.Printf("Creating bazelrc patch: %v", err)
+				return
+			}
+			if err := p.Apply(&dfs); err != nil {
 				log.Printf("Writing to bazelrc file: %v", err)
 				return
 			}
+			patchset.Patches = append(patchset.Patches, *p)
 		}
 	}
 	// TODO: Consider supporting templating in file content to allow dynamic insertion of cert paths.
@@ -409,13 +415,12 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 				break
 			}
 		} else {
+			old := *f
 			switch file.Mode {
 			case OverwriteExisting:
 				f.Contents = file.Content
-				err = dfs.WriteFile(f)
 			case AppendToExisting:
-				f.Contents = append(f.Contents[:], file.Content...)
-				err = dfs.WriteFile(f)
+				f.Contents = slices.Concat(old.Contents, file.Content)
 			case ErrorOnExisting:
 				log.Printf("Custom file %s already exists", path)
 				customFilesFailed = true
@@ -423,11 +428,18 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 			if customFilesFailed {
 				break
 			}
+			p, err := newPatch(&old, f)
 			if err != nil {
+				log.Printf("Creating custom file patch %s: %v", path, err)
+				customFilesFailed = true
+				break
+			}
+			if err := p.Apply(&dfs); err != nil {
 				log.Printf("Writing to custom file %s: %v", path, err)
 				customFilesFailed = true
 				break
 			}
+			patchset.Patches = append(patchset.Patches, *p)
 		}
 	}
 	if customFilesFailed {
@@ -435,7 +447,12 @@ func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.Ba
 	}
 	truststorePatch, err := truststoreCertPatch(dfs, certBytes)
 	if err != nil {
-		log.Printf("patching certstore for %s: %v", id, err)
+		if errors.Is(err, iofs.ErrNotExist) || errors.Is(err, errUnsupportedDistro) {
+			log.Printf("Skipping certstore patch for %s: %v", id, err)
+			succeeded = true
+		} else {
+			log.Printf("Failed to patch certstore for %s: %v", id, err)
+		}
 		return
 	}
 	if err := truststorePatch.Apply(&dfs); err != nil {
