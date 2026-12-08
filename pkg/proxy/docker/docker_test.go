@@ -21,8 +21,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/oss-rebuild/internal/httpx"
 )
 
 var PEM = []byte(`-----BEGIN CERTIFICATE-----
@@ -130,12 +133,23 @@ func orFail(t *testing.T, err error) {
 	}
 }
 
+func must1(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func must[T any](v T, err error) T {
+	must1(err)
+	return v
+}
+
 func setupProxy(t *testing.T, sockName string, dtp *ContainerTruststorePatcher) net.Conn {
 	t.Helper()
-	c, err := net.Dial("unix", sockName)
-	orFail(t, err)
+	transport := must(httpx.NewBoundEndpointTransport(sockName))
+	c := must(net.Dial("unix", sockName))
 	clientIn, clientOut := net.Pipe()
-	go dtp.proxyRequest(clientOut, c)
+	go dtp.proxyRequest(clientOut, c, transport)
 	return clientIn
 }
 
@@ -224,6 +238,89 @@ func TestProxyReplacesStaleSocket(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("Proxy socket %s never reached mode 0660", sock)
+}
+
+func TestProxyTCPDockerHost(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+	backendLn := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer backendLn.Close()
+	backendSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.RequestURI != "/_ping" {
+				http.Error(w, "unexpected "+r.RequestURI, http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go backendSrv.Serve(backendLn)
+	defer backendSrv.Close()
+
+	proxySock := tempSocketName(t)
+	go ctp.Proxy("unix://"+proxySock, "tcp://"+backendLn.Addr().String())
+	var conn net.Conn
+	var err error
+	for range 100 {
+		conn, err = net.Dial("unix", proxySock)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	must1(err)
+	defer conn.Close()
+
+	req := must(http.NewRequest(http.MethodHead, "/_ping", http.NoBody))
+	must1(req.Write(conn))
+	resp := must(http.ReadResponse(bufio.NewReader(conn), req))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Unexpected return code: want=%d got=%d", http.StatusOK, resp.StatusCode)
+	}
+}
+
+func TestProxyRejectsNonCanonicalPaths(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{}))
+	var backendCalled atomic.Bool
+	backendLn := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer backendLn.Close()
+	backendSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backendCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go backendSrv.Serve(backendLn)
+	defer backendSrv.Close()
+
+	proxySock := tempSocketName(t)
+	go ctp.Proxy("unix://"+proxySock, "tcp://"+backendLn.Addr().String())
+	var conn net.Conn
+	var err error
+	for range 100 {
+		conn, err = net.Dial("unix", proxySock)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	must1(err)
+
+	for _, rawPath := range []string{"//containers/create", "/foo/../containers/create"} {
+		conn := must(net.Dial("unix", proxySock))
+		rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", rawPath)
+		must(io.WriteString(conn, rawReq))
+		resp := must(http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost}))
+		resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("POST %s: status = %d, want 400", rawPath, resp.StatusCode)
+		}
+	}
+	if backendCalled.Load() {
+		t.Error("backend should not have been contacted for non-canonical paths")
+	}
 }
 
 func TestPatchOnStart(t *testing.T) {
