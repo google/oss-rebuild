@@ -762,6 +762,18 @@ func (d *ContainerTruststorePatcher) unpatchBeforeCommit(dockerClient *httpx.Bou
 			}
 			resp.Body.Close()
 			newID := container.ID
+			defer func() {
+				if delReq, err := http.NewRequest(http.MethodDelete, "/containers/"+newID, http.NoBody); err == nil {
+					if delResp, err := dockerClient.Do(delReq); err == nil && delResp.Body != nil {
+						delResp.Body.Close()
+					}
+				}
+				if delReq, err := http.NewRequest(http.MethodDelete, "/images/"+img.ID, http.NoBody); err == nil {
+					if delResp, err := dockerClient.Do(delReq); err == nil && delResp.Body != nil {
+						delResp.Body.Close()
+					}
+				}
+			}()
 			u := *r.URL
 			u.RawQuery = strings.ReplaceAll(u.RawQuery, "container="+origID, "container="+newID)
 			r.URL = &u
