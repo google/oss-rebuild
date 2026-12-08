@@ -337,6 +337,191 @@ func (d *ContainerTruststorePatcher) leasePatchSet(container string) *patchSet {
 	return p
 }
 
+func (d *ContainerTruststorePatcher) transformCreate(body []byte) ([]byte, error) {
+	newBody := body
+	// NOTE: This binding overlaps with the cert file we write at start time.
+	// Due to Docker's fs layering behavior, this allows us to ensure export
+	// and commit operations on the container won't pick up any new files or
+	// directories written to the dir during its execution.
+	volName := fmt.Sprintf("proxy-vol%d", d.created.Add(1))
+	var err error
+	newBody, err = addBinding(newBody, volName, filepath.Dir(ProxyCertPath), "rw")
+	if err != nil {
+		return nil, errors.Wrap(err, "adding volume")
+	}
+	var vars []string
+	vars = append(vars, d.envVars...)
+	for _, v := range d.truststoreEnvVars {
+		vars = append(vars, v+"="+ProxyCertPath)
+	}
+	if d.javaTruststoreEnvVar {
+		// NOTE: Since other user-provided values can be set in JAVA_TOOL_OPTIONS,
+		// we merge the proxy-specific arg into the existing value, if present.
+		val, err := getEnvVar(newBody, javaTruststoreEnvVar)
+		if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+			return nil, errors.Wrap(err, "getting env var")
+		}
+		newVal := val
+		if val != "" {
+			newVal = trimQuotes(val) + " "
+		}
+		newVal += "-Djavax.net.ssl.trustStore=" + ProxyCertJKSPath
+		vars = append(vars, javaTruststoreEnvVar+"="+newVal)
+		log.Printf("Updated %s [old=%s, new=%s]", javaTruststoreEnvVar, val, newVal)
+	}
+	if d.proxySocket != "" {
+		newBody, err = addBinding(newBody, d.proxySocket, proxySocketPath, "rw")
+		if err != nil {
+			return nil, errors.Wrap(err, "adding docker bindings")
+		}
+		vars = append(vars, dockerEnvVar+"=unix://"+proxySocketPath)
+		log.Printf("Bound %s to %s", d.proxySocket, proxySocketPath)
+	}
+	newBody, err = addEnvVars(newBody, vars)
+	if err != nil {
+		return nil, errors.Wrap(err, "adding env vars")
+	}
+	if d.networkOverride != "" {
+		network, err := getNetwork(newBody)
+		if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+			return nil, errors.Wrap(err, "getting network")
+		}
+		log.Printf("Modifying network from %s to %s", network, d.networkOverride)
+		newBody, err = setNetwork(newBody, d.networkOverride)
+		if err != nil {
+			return nil, errors.Wrap(err, "setting network")
+		}
+	}
+	return newBody, nil
+}
+
+func (d *ContainerTruststorePatcher) applyContainerPatches(dockerClient httpx.BasicClient, id string) {
+	dfs := dockerfs.Filesystem{Client: dockerClient, Container: id}
+	certBytes := cert.ToPEM(&d.cert)
+	// NOTE: This doesn't need to be cleaned up due to the enclosing volume
+	// binding made at creation time.
+	if err := createFile(dfs, certBytes, ProxyCertPath); err != nil {
+		log.Printf("Creating proxy cert: %v", err)
+		return
+	}
+	if d.javaTruststoreEnvVar {
+		jks, err := cert.ToJKS(&d.cert)
+		if err != nil {
+			log.Printf("Generating java proxy cert: %v", err)
+			return
+		}
+		if err := createFile(dfs, jks, ProxyCertJKSPath); err != nil {
+			log.Printf("Creating java proxy cert: %v", err)
+			return
+		}
+	}
+	if d.bazelTruststore {
+		bazelRCContents := fmt.Sprintf("startup --host_jvm_args=-Djavax.net.ssl.trustStore=%s", ProxyCertJKSPath)
+		bazelRCBytes := []byte(bazelRCContents)
+		f, err := dfs.OpenAndResolve(bazelSystemRCPath)
+		if err != nil {
+			if errors.Is(err, iofs.ErrNotExist) {
+				if err := createFile(dfs, bazelRCBytes, bazelSystemRCPath); err != nil {
+					log.Printf("Creating bazelrc file: %v", err)
+					return
+				}
+			} else {
+				log.Printf("Reading bazelrc file: %v", err)
+				return
+			}
+		} else {
+			f.Contents = append(f.Contents[:], bazelRCBytes...)
+			err = dfs.WriteFile(f)
+			if err != nil {
+				log.Printf("Writing to bazelrc file: %v", err)
+				return
+			}
+		}
+	}
+	// TODO: Consider supporting templating in file content to allow dynamic insertion of cert paths.
+	customFilesFailed := false
+	for path, file := range d.customFiles {
+		f, err := dfs.OpenAndResolve(path)
+		if err != nil {
+			if errors.Is(err, iofs.ErrNotExist) {
+				if err := createFile(dfs, file.Content, path); err != nil {
+					log.Printf("Creating custom file %s: %v", path, err)
+					customFilesFailed = true
+					break
+				}
+			} else {
+				log.Printf("Reading custom file %s: %v", path, err)
+				customFilesFailed = true
+				break
+			}
+		} else {
+			switch file.Mode {
+			case OverwriteExisting:
+				f.Contents = file.Content
+				err = dfs.WriteFile(f)
+			case AppendToExisting:
+				f.Contents = append(f.Contents[:], file.Content...)
+				err = dfs.WriteFile(f)
+			case ErrorOnExisting:
+				log.Printf("Custom file %s already exists", path)
+				customFilesFailed = true
+			}
+			if customFilesFailed {
+				break
+			}
+			if err != nil {
+				log.Printf("Writing to custom file %s: %v", path, err)
+				customFilesFailed = true
+				break
+			}
+		}
+	}
+	if customFilesFailed {
+		return
+	}
+	patchset := d.leasePatchSet(id)
+	defer patchset.Unlock()
+	if len(patchset.Patches) > 0 {
+		log.Printf("Active patches applied for %s", id)
+		return
+	}
+	truststorePatch, err := truststoreCertPatch(dfs, certBytes)
+	if err != nil {
+		log.Printf("patching certstore for %s: %v", id, err)
+		return
+	}
+	if err := truststorePatch.Apply(&dfs); err != nil {
+		log.Printf("Unable to apply patch for %s: %v", id, err)
+		return
+	}
+	patchset.Patches = append(patchset.Patches, *truststorePatch)
+}
+
+func repatchContainer(dfs *dockerfs.Filesystem, id string, patchset *patchSet) {
+	var applied []int
+	for i, p := range patchset.Patches {
+		if err := p.Apply(dfs); err != nil {
+			log.Printf("Failed to re-apply patches for %s: %s", id, err)
+		} else {
+			applied = append(applied, i)
+		}
+	}
+	if len(applied) == 0 {
+		patchset.Patches = patchset.Patches[:0]
+	} else if len(applied) != len(patchset.Patches) {
+		log.Printf("Attempting to recover from patch application failure for %s", id)
+		for _, idx := range applied {
+			p := patchset.Patches[idx]
+			if err := p.Revert(dfs); err != nil {
+				// Rollback failed. We're in an inconsistent state so crashing
+				// is the safest option.
+				log.Fatalf("Failed to recover from repatch failure for %s: %s", id, err)
+			}
+		}
+		patchset.Patches = patchset.Patches[:0]
+	}
+}
+
 // Proxy serves the Docker API while patching the container truststore.
 func (d *ContainerTruststorePatcher) Proxy(srvAddr, dockerHost string) {
 	transport, err := httpx.NewBoundEndpointTransport(dockerHost)
@@ -446,60 +631,9 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 		if err != nil {
 			log.Fatalf("Failed to read body for request %s: %s", req.URL.Path, err)
 		}
-		newBody := body
-		// NOTE: This binding overlaps with the cert file we write at start time.
-		// Due to Docker's fs layering behavior, this allows us to ensure export
-		// and commit operations on the container won't pick up any new files or
-		// directories written to the dir during its execution.
-		volName := fmt.Sprintf("proxy-vol%d", d.created.Add(1))
-		newBody, err = addBinding(newBody, volName, filepath.Dir(ProxyCertPath), "rw")
+		newBody, err := d.transformCreate(body)
 		if err != nil {
-			log.Fatalf("Failed to add volume for request %s: %s", req.URL.Path, err)
-		}
-		var vars []string
-		for _, v := range d.envVars {
-			vars = append(vars, v)
-		}
-		for _, v := range d.truststoreEnvVars {
-			vars = append(vars, v+"="+ProxyCertPath)
-		}
-		if d.javaTruststoreEnvVar {
-			// NOTE: Since other user-provided values can be set in JAVA_TOOL_OPTIONS,
-			// we merge the proxy-specific arg into the existing value, if present.
-			val, err := getEnvVar(newBody, javaTruststoreEnvVar)
-			if err != nil && !errors.Is(err, iofs.ErrNotExist) {
-				log.Fatalf("Failed to get env var for request %s: %s", req.URL.Path, err)
-			}
-			newVal := val
-			if val != "" {
-				newVal = trimQuotes(val) + " "
-			}
-			newVal += "-Djavax.net.ssl.trustStore=" + ProxyCertJKSPath
-			vars = append(vars, javaTruststoreEnvVar+"="+newVal)
-			log.Printf("Updated %s [old=%s, new=%s]", javaTruststoreEnvVar, val, newVal)
-		}
-		if d.proxySocket != "" {
-			newBody, err = addBinding(newBody, d.proxySocket, proxySocketPath, "rw")
-			if err != nil {
-				log.Fatalf("failed to add docker bindings for request %s: %s", req.URL.Path, err)
-			}
-			vars = append(vars, dockerEnvVar+"=unix://"+proxySocketPath)
-			log.Printf("Bound %s to %s", d.proxySocket, proxySocketPath)
-		}
-		newBody, err = addEnvVars(newBody, vars)
-		if err != nil {
-			log.Fatalf("Failed to add env vars for request %s: %s", req.URL.Path, err)
-		}
-		if d.networkOverride != "" {
-			network, err := getNetwork(newBody)
-			if err != nil && !errors.Is(err, iofs.ErrNotExist) {
-				log.Fatalf("Failed to get network for request %s: %s", req.URL.Path, err)
-			}
-			log.Printf("Modifying network from %s to %s", network, d.networkOverride)
-			newBody, err = setNetwork(newBody, d.networkOverride)
-			if err != nil {
-				log.Fatalf("Failed to set network for request %s: %s", req.URL.Path, err)
-			}
+			log.Fatalf("Failed to transform body for request %s: %s", req.URL.Path, err)
 		}
 		req.ContentLength = int64(len(newBody))
 		req.Body = io.NopCloser(bytes.NewReader(newBody))
@@ -515,108 +649,7 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 			}
 			return
 		}
-		dfs := dockerfs.Filesystem{Client: serverClient, Container: id}
-		certBytes := cert.ToPEM(&d.cert)
-		// NOTE: This doesn't need to be cleaned up due to the enclosing volume
-		// binding made at creation time.
-		if err := createFile(dfs, certBytes, ProxyCertPath); err != nil {
-			log.Printf("Creating proxy cert: %v", err)
-			break
-		}
-		if d.javaTruststoreEnvVar {
-			jks, err := cert.ToJKS(&d.cert)
-			if err != nil {
-				log.Printf("Generating java proxy cert: %v", err)
-				break
-			}
-			if err := createFile(dfs, jks, ProxyCertJKSPath); err != nil {
-				log.Printf("Creating java proxy cert: %v", err)
-				break
-			}
-		}
-		if d.bazelTruststore {
-			bazelRCContents := fmt.Sprintf("startup --host_jvm_args=-Djavax.net.ssl.trustStore=%s", ProxyCertJKSPath)
-			bazelRCBytes := []byte(bazelRCContents)
-			f, err := dfs.OpenAndResolve(bazelSystemRCPath)
-			if err != nil {
-				if errors.Is(err, iofs.ErrNotExist) {
-					if err := createFile(dfs, bazelRCBytes, bazelSystemRCPath); err != nil {
-						log.Printf("Creating bazelrc file: %v", err)
-						break
-					}
-				} else {
-					log.Printf("Reading bazelrc file: %v", err)
-					break
-				}
-			} else {
-				f.Contents = append(f.Contents[:], bazelRCBytes...)
-				err = dfs.WriteFile(f)
-				if err != nil {
-					log.Printf("Writing to bazelrc file: %v", err)
-					break
-				}
-			}
-		}
-		// TODO: Consider supporting templating in file content to allow dynamic insertion of cert paths.
-		customFilesFailed := false
-		for path, file := range d.customFiles {
-			f, err := dfs.OpenAndResolve(path)
-			if err != nil {
-				if errors.Is(err, iofs.ErrNotExist) {
-					if err := createFile(dfs, file.Content, path); err != nil {
-						log.Printf("Creating custom file %s: %v", path, err)
-						customFilesFailed = true
-						break
-					}
-				} else {
-					log.Printf("Reading custom file %s: %v", path, err)
-					customFilesFailed = true
-					break
-				}
-			} else {
-				switch file.Mode {
-				case OverwriteExisting:
-					f.Contents = file.Content
-					err = dfs.WriteFile(f)
-				case AppendToExisting:
-					f.Contents = append(f.Contents[:], file.Content...)
-					err = dfs.WriteFile(f)
-				case ErrorOnExisting:
-					log.Printf("Custom file %s already exists", path)
-					customFilesFailed = true
-				}
-				if customFilesFailed {
-					break
-				}
-				if err != nil {
-					log.Printf("Writing to custom file %s: %v", path, err)
-					customFilesFailed = true
-					break
-				}
-			}
-		}
-		if customFilesFailed {
-			break
-		}
-		patchset := d.leasePatchSet(id)
-		if len(patchset.Patches) > 0 {
-			log.Printf("Active patches applied for %s", id)
-			patchset.Unlock()
-			break
-		}
-		truststorePatch, err := truststoreCertPatch(dfs, certBytes)
-		if err != nil {
-			log.Printf("patching certstore for %s: %v", id, err)
-			patchset.Unlock()
-			break
-		}
-		if err := truststorePatch.Apply(&dfs); err != nil {
-			log.Printf("Unable to apply patch for %s: %v", id, err)
-			patchset.Unlock()
-			break
-		}
-		patchset.Patches = append(patchset.Patches, *truststorePatch)
-		patchset.Unlock()
+		d.applyContainerPatches(serverClient, id)
 	case unpatchTruststoreAndEnvVarsDuring:
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -725,30 +758,7 @@ func (d *ContainerTruststorePatcher) proxyRequest(clientConn, serverConn net.Con
 			}
 		}
 		// Re-apply the patches once the command completes.
-		defer func() {
-			var applied []int
-			for i, p := range patchset.Patches {
-				if err := p.Apply(&dfs); err != nil {
-					log.Printf("Failed to re-apply patches for %s: %s", id, err)
-				} else {
-					applied = append(applied, i)
-				}
-			}
-			if len(applied) == 0 {
-				patchset.Patches = patchset.Patches[:0]
-			} else if len(applied) != len(patchset.Patches) {
-				log.Printf("Attempting to recover from patch application failure for %s", id)
-				for _, idx := range applied {
-					p := patchset.Patches[idx]
-					if err := p.Revert(&dfs); err != nil {
-						// Rollback failed. We're in an inconsistent state so crashing
-						// is the safest option.
-						log.Fatalf("Failed to recover from repatch failure for %s: %s", id, err)
-					}
-				}
-				patchset.Patches = patchset.Patches[:0]
-			}
-		}()
+		defer repatchContainer(&dfs, id, patchset)
 	}
 	// Round-trip request to API server and complete request with client..
 	// TODO: Use HTTPClient once Upgrade works.
