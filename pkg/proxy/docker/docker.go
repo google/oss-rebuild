@@ -79,14 +79,19 @@ func (e containerNotFoundError) Error() string {
 func resolveContainerID(c *httpx.BoundEndpointClient, id string) (string, error) {
 	log.Printf("Resolving container ID: %s", id)
 	resp, err := c.Get("/containers/" + id + "/json")
+	if err != nil {
+		return "", err
+	}
+	if resp.Body != nil {
+		defer resp.Body.Close()
+	}
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return "", containerNotFoundError{id}
 	case http.StatusInternalServerError:
-		log.Printf("Failed to resolve ID for %s: %s", id, err)
+		log.Printf("Failed to resolve ID for %s: %s", id, resp.Status)
 		return "", errors.New("Internal server error")
 	default:
-		defer resp.Body.Close()
 		container := struct {
 			ID string `json:"Id"`
 		}{}

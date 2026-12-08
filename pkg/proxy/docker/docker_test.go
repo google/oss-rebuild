@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -25,6 +26,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/oss-rebuild/internal/httpx"
 )
 
 var PEM = []byte(`-----BEGIN CERTIFICATE-----
@@ -221,6 +224,31 @@ func TestProxyNormalReq(t *testing.T) {
 	orFail(t, err)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("Unexpected return code: want=%d got=%d", http.StatusOK, resp.StatusCode)
+	}
+}
+
+func TestResolveContainerIDErrors(t *testing.T) {
+	closed := httptest.NewServer(nil)
+	closed.Close()
+	if _, err := resolveContainerID(httpx.NewBoundEndpointClient(must(httpx.NewBoundEndpointTransport(closed.URL))), "abc"); err == nil {
+		t.Fatal("expected transport error for closed daemon")
+	}
+
+	var status int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	client := httpx.NewBoundEndpointClient(must(httpx.NewBoundEndpointTransport(srv.URL)))
+
+	status = http.StatusNotFound
+	var notFound containerNotFoundError
+	if _, err := resolveContainerID(client, "abc"); !errors.As(err, &notFound) {
+		t.Fatalf("404 err = %v, want containerNotFoundError", err)
+	}
+	status = http.StatusInternalServerError
+	if _, err := resolveContainerID(client, "abc"); err == nil {
+		t.Fatal("expected error for 500 response")
 	}
 }
 
