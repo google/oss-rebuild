@@ -4,13 +4,17 @@
 package docker
 
 import (
+	"fmt"
 	re "regexp"
 
 	"github.com/google/oss-rebuild/internal/proxy/dockerfs"
 	"github.com/pkg/errors"
 )
 
-var distroPattern = re.MustCompile(`\bID=["'']?([^\r\n]+?)["'']?[\r\n]`)
+var (
+	distroPattern        = re.MustCompile(`\bID=["'']?([^\r\n]+?)["'']?[\r\n]`)
+	errUnsupportedDistro = errors.New("unsupported distro")
+)
 
 // distro returns the given container's distribution identifier.
 func distro(dfs *dockerfs.Filesystem) (string, error) {
@@ -25,7 +29,7 @@ func distro(dfs *dockerfs.Filesystem) (string, error) {
 	}
 	matches := distroPattern.FindSubmatch(f.Contents)
 	if matches == nil {
-		return "", errors.New("distro identifier not found")
+		return "", fmt.Errorf("%w: distro identifier not found", errUnsupportedDistro)
 	}
 	return string(matches[1]), nil
 }
@@ -63,6 +67,6 @@ func locateTruststore(dfs *dockerfs.Filesystem) (*dockerfs.File, error) {
 		// https://github.com/GoogleContainerTools/kaniko/blob/e328007bc1fa0d8c2eacf1918bebbabc923abafa/deploy/Dockerfile#L69
 		return dfs.OpenAndResolve("/kaniko/ssl/certs/ca-certificates.crt")
 	default:
-		return nil, errors.Errorf("unsupported distro: %s", d)
+		return nil, fmt.Errorf("%w: %s", errUnsupportedDistro, d)
 	}
 }
