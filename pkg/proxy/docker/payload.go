@@ -6,6 +6,7 @@ package docker
 import (
 	"encoding/json"
 	iofs "io/fs"
+	"slices"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -156,6 +157,9 @@ func addEnvVars(imageSpec []byte, newVars []string) (newSpec []byte, err error) 
 	return newSpec, nil
 }
 
+// removeEnvVars reverses addEnvVars by removing the last matching Env entry
+// for each item in varNames. Each item may be a bare key ("FOO") or an exact
+// "KEY=VAL" string.
 func removeEnvVars(imageSpec []byte, varNames []string) (newSpec []byte, err error) {
 	img := make(map[string]any)
 	if err = json.Unmarshal(imageSpec, &img); err != nil {
@@ -169,6 +173,7 @@ func removeEnvVars(imageSpec []byte, varNames []string) (newSpec []byte, err err
 	if !ok {
 		return nil, errors.Errorf("unexpected type of Env\nBody: %s", string(imageSpec))
 	}
+	remaining := slices.Clone(varNames)
 	stripped := make([]string, 0)
 	for i := range envs {
 		env, ok := envs[len(envs)-i-1].(string)
@@ -177,7 +182,7 @@ func removeEnvVars(imageSpec []byte, varNames []string) (newSpec []byte, err err
 		}
 		var j int
 		var varName string
-		for j, varName = range varNames {
+		for j, varName = range remaining {
 			if env == varName || strings.HasPrefix(env, varName+"=") {
 				goto skip
 			}
@@ -185,8 +190,8 @@ func removeEnvVars(imageSpec []byte, varNames []string) (newSpec []byte, err err
 		stripped = append(stripped, env)
 		continue
 	skip:
-		varNames[j] = varNames[len(varNames)-1]
-		varNames = varNames[:len(varNames)-1]
+		remaining[j] = remaining[len(remaining)-1]
+		remaining = remaining[:len(remaining)-1]
 	}
 	// Reverse list.
 	for i := range stripped[:(len(stripped)+1)/2] {

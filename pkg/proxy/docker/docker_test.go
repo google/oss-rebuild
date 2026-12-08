@@ -593,6 +593,41 @@ func TestUnpatchDuringExport(t *testing.T) {
 	orFail(t, <-outcome) // PUT /archive?path=/etc/ssl
 }
 
+func TestCommitStripsConfiguredEnvVars(t *testing.T) {
+	ctp := must(NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{
+		EnvVars:           []string{"HTTP_PROXY=http://proxy:3128"},
+		TruststoreEnvVars: []string{"SSL_CERT_FILE"},
+	}))
+	gotBody := make(chan []byte, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.RequestURI {
+		case "/containers/abc/json":
+			_, _ = w.Write([]byte(`{"Id":"def"}`))
+		case "/commit?container=abc":
+			b, _ := io.ReadAll(r.Body)
+			gotBody <- b
+			_, _ = w.Write([]byte(`{"Id":"sha256:out"}`))
+		default:
+			http.Error(w, "unexpected "+r.RequestURI, http.StatusInternalServerError)
+		}
+	}))
+	defer backend.Close()
+	proxy := httptest.NewServer(must(ctp.NewProxyServer(backend.URL)))
+	defer proxy.Close()
+
+	body := `{"Env":["KEEP=1","HTTP_PROXY=http://proxy:3128","SSL_CERT_FILE=/var/cache/proxy.crt"]}`
+	resp := must(proxy.Client().Post(proxy.URL+"/commit?container=abc", "application/json", strings.NewReader(body)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var cfg struct{ Env []string }
+	must1(json.Unmarshal(<-gotBody, &cfg))
+	if !slices.Equal(cfg.Env, []string{"KEEP=1"}) {
+		t.Fatalf("commit Env = %v, want [KEEP=1]", cfg.Env)
+	}
+}
+
 func TestUnpatchDuringCommit(t *testing.T) {
 	ctp, _ := NewContainerTruststorePatcher(CERT, ContainerTruststorePatcherOpts{})
 	sock := tempSocketName(t)
