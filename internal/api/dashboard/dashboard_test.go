@@ -29,6 +29,7 @@ func TestRegisterAssets(t *testing.T) {
 		{FaviconPath, "image/svg+xml", "<svg"},
 		{ChartsJSPath, "text/javascript; charset=utf-8", "data-chart"},
 		{DashboardJSPath, "text/javascript; charset=utf-8", "aria-current"},
+		{RobotsPath, "text/plain; charset=utf-8", "User-agent: *"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		rec := httptest.NewRecorder()
