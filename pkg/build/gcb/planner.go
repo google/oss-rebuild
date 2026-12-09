@@ -416,9 +416,11 @@ var gcbStandardBuildTpl = template.Must(
 //     the "container:build" network.
 //   - Egress: The build's namespace redirects non-loopback HTTP, TLS, and DNS
 //     traffic to the proxy and rejects Docker's embedded resolver (127.0.0.11)
-//     and all other non-loopback output. Both /etc/resolv.conf and buildkit's
-//     [dns] config point at the proxy DNS listener, which forwards permitted
-//     queries to the configured resolver.
+//     and all other non-loopback output, and proxynet is created as an
+//     internal Docker network so raw packet sockets cannot route off the
+//     bridge. Both /etc/resolv.conf and buildkit's [dns] config point at the
+//     proxy DNS listener, which forwards permitted queries to the configured
+//     resolver.
 //   - User setup: The proxy runs as a dedicated non-root system user inside
 //     the proxy container. Since user namespaces are not shared between
 //     containers, we create the user at the top level and recreate it with the
@@ -447,7 +449,7 @@ var gcbProxyBuildTpl = template.Must(
 			{{- end}}
 			curl -f {{if .ProxyAuth}}-H @/tmp/auth_header {{end -}} {{.ProxyURL}} > proxy
 			chmod +x proxy
-			docker network create proxynet
+			docker network create --internal proxynet
 			useradd --system {{.User}}
 			uid=$(id -u {{.User}})
 			dnsIP=$(getent ahostsv4 {{.DNSServer}})
