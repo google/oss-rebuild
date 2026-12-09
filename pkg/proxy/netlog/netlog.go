@@ -50,7 +50,7 @@ func CaptureActivityLog(t *goproxy.ProxyHttpServer, mx *sync.Mutex) *NetworkActi
 			Method:   req.Method,
 			Scheme:   req.URL.Scheme,
 			Host:     host,
-			Path:     req.URL.Path,
+			Path:     req.URL.EscapedPath(),
 			PeerPort: peerPort,
 			Time:     time.Now(),
 		}
