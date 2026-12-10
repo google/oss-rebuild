@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/elazarl/goproxy"
+	"github.com/google/oss-rebuild/internal/cache"
 	"github.com/google/oss-rebuild/internal/proxy/handshake"
 	"github.com/google/oss-rebuild/pkg/proxy/cert"
 	"github.com/google/oss-rebuild/pkg/proxy/netlog"
@@ -86,6 +87,8 @@ func rejectNonPublicControl(_, address string, _ syscall.RawConn) error {
 }
 
 // ConfigureGoproxyCA sets the global intermediate CA used by goproxy.
+// NOTE: Call it before a server starts serving. A server keeps the leaves it
+// has cached, and they stay signed by the previous CA.
 func ConfigureGoproxyCA(ca *tls.Certificate) {
 	// TODO: Refactor TLSConfigFromCA to support ed25519.
 	goproxy.OkConnect = &goproxy.ConnectAction{Action: goproxy.ConnectAccept, TLSConfig: goproxy.TLSConfigFromCA(ca)}
@@ -94,10 +97,57 @@ func ConfigureGoproxyCA(ca *tls.Certificate) {
 	goproxy.RejectConnect = &goproxy.ConnectAction{Action: goproxy.ConnectReject, TLSConfig: goproxy.TLSConfigFromCA(ca)}
 }
 
+const (
+	// maxCachedCerts bounds certCache because clients choose the hostnames that key it.
+	// It sits well above the number of hosts a build is expected to contact.
+	maxCachedCerts = 1024
+	// RFC 1035 section 2.3.4 limits a domain name to 255 octets.
+	maxCachedHostnameLen = 255
+)
+
+// certCache is the default goproxy CertStore. Without one, goproxy generates a
+// key and signs a leaf certificate for every intercepted connection.
+// NOTE: Each server owns one. Leaves are keyed by hostname alone, so a cache
+// shared across servers would keep serving leaves signed by a CA that
+// ConfigureGoproxyCA replaced.
+// NOTE: Entries never expire. goproxy leaves are valid for 365 days and the CA
+// from cert.GenerateCA for 7, so the CA runs out first.
+type certCache struct {
+	certs cache.CoalescingMemoryCache[string, *tls.Certificate]
+	mx    sync.Mutex // guards added and ties its reset to Clear
+	added int        // hostnames stored in certs since the last Clear
+}
+
+// Fetch implements goproxy.CertStorage. Fetches of one hostname share a single
+// gen call until the cache is cleared, and a failed gen is not kept.
+func (c *certCache) Fetch(hostname string, gen func() (*tls.Certificate, error)) (*tls.Certificate, error) {
+	// NOTE: A leaf grows with its hostname, so a name too long to resolve is signed but not kept.
+	if len(hostname) > maxCachedHostnameLen {
+		return gen()
+	}
+	// Clearing before GetOrSet rather than inside its fetch function keeps the entry being signed.
+	c.mx.Lock()
+	if c.added >= maxCachedCerts {
+		c.certs.Clear()
+		c.added = 0
+	}
+	c.mx.Unlock()
+	return c.certs.GetOrSet(hostname, func() (*tls.Certificate, error) {
+		// The cache reports no size, but GetOrSet runs this only for the call that stored an entry.
+		// NOTE: Fetches that pass the check above before counting here can exceed the
+		// bound by the number in flight, until a later Fetch clears.
+		c.mx.Lock()
+		c.added++
+		c.mx.Unlock()
+		return gen()
+	})
+}
+
 // NewTransparentProxyServer constructs a ProxyHttpServer.
 func NewTransparentProxyServer(verbose bool) *goproxy.ProxyHttpServer {
 	t := goproxy.NewProxyHttpServer()
 	t.Verbose = verbose
+	t.CertStore = new(certCache)
 	// Ignore pre-existing http(s) proxy env vars.
 	t.ConnectDial = nil
 	// Timeout and KeepAlive match http.DefaultTransport.
@@ -183,6 +233,8 @@ type TransparentProxyServiceOpts struct {
 }
 
 // NewTransparentProxyService creates a new TransparentProxyService.
+// NOTE: It gives p a CertStore when p has none. That store is keyed by hostname
+// alone, so set one beforehand if p signs with more than one CA.
 func NewTransparentProxyService(p *goproxy.ProxyHttpServer, ca *tls.Certificate, mode PolicyMode, opts TransparentProxyServiceOpts) TransparentProxyService {
 	m := new(sync.Mutex)
 	if !mode.IsValid() {
@@ -190,6 +242,10 @@ func NewTransparentProxyService(p *goproxy.ProxyHttpServer, ca *tls.Certificate,
 	}
 	if mode != DisabledMode && opts.Policy == nil {
 		log.Fatalf("Invalid policy: %v", opts.Policy)
+	}
+	// NOTE: Callers may pass a goproxy server that NewTransparentProxyServer did not build.
+	if p.CertStore == nil {
+		p.CertStore = new(certCache)
 	}
 	networkLog := &netlog.NetworkActivityLog{}
 	if !opts.SkipLogging {

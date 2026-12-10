@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -23,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elazarl/goproxy"
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/oss-rebuild/pkg/proxy/cert"
 	"github.com/google/oss-rebuild/pkg/proxy/policy"
 )
@@ -575,5 +578,126 @@ func TestRejectNonPublicDial(t *testing.T) {
 	}
 	if got := hits.Load(); got != 0 {
 		t.Errorf("loopback server received %d requests, want 0", got)
+	}
+}
+
+func TestCertCacheFetch(t *testing.T) {
+	long := strings.Repeat("a", maxCachedHostnameLen+1)
+	fill := make([]string, maxCachedCerts)
+	for i := range fill {
+		fill[i] = fmt.Sprintf("%d.test", i)
+	}
+	for _, tc := range []struct {
+		name     string
+		hosts    []string
+		failures int // leading signings that fail
+		want     []string
+	}{
+		{name: "RepeatedHostSignsOnce", hosts: []string{"a.test", "a.test"}, want: []string{"a.test"}},
+		{name: "DistinctHostsSignSeparately", hosts: []string{"a.test", "b.test", "a.test", "b.test"}, want: []string{"a.test", "b.test"}},
+		{name: "FailedSigningIsNotCached", hosts: []string{"a.test", "a.test", "a.test"}, failures: 1, want: []string{"a.test", "a.test"}},
+		{name: "HitsDoNotFillBound", hosts: slices.Repeat([]string{"a.test"}, maxCachedCerts+1), want: []string{"a.test"}},
+		{name: "BelowBoundKeepsHosts", hosts: slices.Concat(fill[:maxCachedCerts-1], fill[:1]), want: fill[:maxCachedCerts-1]},
+		{name: "BoundForgetsHosts", hosts: slices.Concat(fill, fill[:1]), want: slices.Concat(fill, fill[:1])},
+		{name: "OverlongHostIsNotCached", hosts: []string{long, long}, want: []string{long, long}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := new(certCache)
+			var signed []string
+			last := map[string]*tls.Certificate{}
+			for _, host := range tc.hosts {
+				got, err := c.Fetch(host, func() (*tls.Certificate, error) {
+					signed = append(signed, host)
+					if len(signed) <= tc.failures {
+						return nil, errors.New("signing failed")
+					}
+					last[host] = new(tls.Certificate)
+					return last[host], nil
+				})
+				if got != last[host] || (err != nil) != (got == nil) {
+					t.Fatalf("Fetch(%q) = %p, %v, want %p", host, got, err, last[host])
+				}
+			}
+			if diff := cmp.Diff(tc.want, signed); diff != "" {
+				t.Errorf("signed hostnames mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCertCacheFetchConcurrent(t *testing.T) {
+	const fetchers = 8
+	c := new(certCache)
+	want := new(tls.Certificate)
+	var signings atomic.Int32
+	signing, release := make(chan struct{}, fetchers), make(chan struct{})
+	leaves := make(chan *tls.Certificate, fetchers)
+	var started, done sync.WaitGroup
+	started.Add(fetchers)
+	for range fetchers {
+		done.Go(func() {
+			started.Done()
+			leaf, err := c.Fetch("a.test", func() (*tls.Certificate, error) {
+				signings.Add(1)
+				signing <- struct{}{}
+				<-release
+				return want, nil
+			})
+			if err != nil {
+				t.Errorf("Fetch(a.test): %v", err)
+			}
+			leaves <- leaf
+		})
+	}
+	// The first signing stays open until every fetcher is running, so the others
+	// either wait on it or find its result.
+	started.Wait()
+	<-signing
+	// NOTE: This call deadlocks if a signing in flight blocks other hostnames.
+	if _, err := c.Fetch("b.test", func() (*tls.Certificate, error) { return new(tls.Certificate), nil }); err != nil {
+		t.Errorf("Fetch(b.test): %v", err)
+	}
+	close(release)
+	done.Wait()
+	close(leaves)
+	for leaf := range leaves {
+		if leaf != want {
+			t.Errorf("Fetch(a.test) = %p, want %p", leaf, want)
+		}
+	}
+	if n := signings.Load(); n != 1 {
+		t.Errorf("a.test signings = %d, want 1", n)
+	}
+}
+
+func TestDefaultCertStore(t *testing.T) {
+	callerStore := new(certCache)
+	wrap := func(p *goproxy.ProxyHttpServer) *goproxy.ProxyHttpServer {
+		NewTransparentProxyService(p, nil, DisabledMode, TransparentProxyServiceOpts{SkipLogging: true})
+		return p
+	}
+	for _, tc := range []struct {
+		name     string
+		server   func() *goproxy.ProxyHttpServer
+		wantKept bool // the store must still be callerStore
+	}{
+		{name: "ServerSetsStore", server: func() *goproxy.ProxyHttpServer { return NewTransparentProxyServer(false) }},
+		{name: "ServiceSetsStoreOnBareServer", server: func() *goproxy.ProxyHttpServer { return wrap(goproxy.NewProxyHttpServer()) }},
+		{name: "ServiceKeepsCallerStore", server: func() *goproxy.ProxyHttpServer { return wrap(&goproxy.ProxyHttpServer{CertStore: callerStore}) }, wantKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := tc.server()
+			got, ok := server.CertStore.(*certCache)
+			if !ok || got == nil {
+				t.Fatalf("CertStore = %T, want a certCache", server.CertStore)
+			}
+			if kept := got == callerStore; kept != tc.wantKept {
+				t.Errorf("CertStore is the caller's = %v, want %v", kept, tc.wantKept)
+			}
+			// NOTE: Servers that shared a default store would serve leaves signed by a replaced CA.
+			if shared := tc.server().CertStore == server.CertStore; shared != tc.wantKept {
+				t.Errorf("a second server shares the CertStore = %v, want %v", shared, tc.wantKept)
+			}
+		})
 	}
 }
