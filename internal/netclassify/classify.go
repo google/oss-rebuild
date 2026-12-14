@@ -16,8 +16,11 @@ import (
 // OCI
 var (
 	// Standard OCI API
-	ociManifestRegex = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9_]+/)?[a-zA-Z0-9._-]+)/manifests/(?P<id>[a-zA-Z0-9._:-]+)$`)
-	ociBlobRegex     = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9_]+/)?[a-zA-Z0-9._-]+)/blobs/(?P<id>[a-z0-9]+:[a-f0-9]+)$`)
+	ociManifestRegex = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]+)/manifests/(?P<id>[a-zA-Z0-9._:-]+)$`)
+	ociBlobRegex     = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]+)/blobs/(?P<id>[a-z0-9]+:[a-f0-9]+)$`)
+	ociCDNBlobRegex  = regexp.MustCompile(`^/v2/blobs/sha256/[a-f0-9]{2}/(?P<digest>[a-f0-9]{64})/data$`)
+	quayCDNHostRegex = regexp.MustCompile(`^cdn\d*\.quay\.io$`)
+	quayCDNBlobRegex = regexp.MustCompile(`^/sha256/[a-f0-9]{2}/(?P<digest>[a-f0-9]{64})$`)
 
 	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[a-z0-9._-]+)/(?P<repo>main|community|testing)/(?P<arch>[a-z0-9_]+)/(?P<package>[a-zA-Z0-9._+]+)-(?P<version>\d[a-zA-Z0-9._+]*-r\d+)\.apk$`)
 )
@@ -125,9 +128,9 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return Resource{}, ErrUnclean
 	}
 	switch host {
-	case "registry-1.docker.io":
+	case "registry-1.docker.io", "mirror.gcr.io", "quay.io":
 		return classifyOCI(host, p, "")
-	case "production.cloudflare.docker.com":
+	case "production.cloudflare.docker.com", "production.cloudfront.docker.com":
 		return classifyOCI(host, p, "/registry-v2/docker/registry")
 	case "auth.docker.io":
 		if p == "/token" {
@@ -157,6 +160,13 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 	case "github.com":
 		return classifyGitHub(host, p)
 	default:
+		if quayCDNHostRegex.MatchString(host) {
+			if m := quayCDNBlobRegex.FindStringSubmatch(p); m != nil {
+				digest := "sha256:" + m[quayCDNBlobRegex.SubexpIndex("digest")]
+				return Resource{Kind: KindArtifact, Host: host, Ecosystem: "docker-blob", Version: digest}, nil
+			}
+			return Resource{}, ErrUnclassified
+		}
 		return Resource{}, ErrUnclassified
 	}
 }
@@ -246,6 +256,9 @@ func classifyOCI(host, p, prefix string) (Resource, error) {
 			return Resource{}, ErrUnclassified
 		}
 	}
+	if prefix == "" && (p == "/v2" || p == "/v2/" || (host == "quay.io" && p == "/v2/auth")) {
+		return Resource{Kind: KindAuth, Host: host, Ecosystem: "docker"}, nil
+	}
 	if m := ociManifestRegex.FindStringSubmatch(p); m != nil {
 		image, id := m[ociManifestRegex.SubexpIndex("image")], m[ociManifestRegex.SubexpIndex("id")]
 		return Resource{
@@ -267,6 +280,17 @@ func classifyOCI(host, p, prefix string) (Resource, error) {
 			Version:   id,
 			PURL:      fmt.Sprintf("pkg:docker-blob/%s@%s", image, id),
 		}, nil
+	}
+	if prefix != "" {
+		if m := ociCDNBlobRegex.FindStringSubmatch(p); m != nil {
+			digest := "sha256:" + m[ociCDNBlobRegex.SubexpIndex("digest")]
+			return Resource{
+				Kind:      KindArtifact,
+				Host:      host,
+				Ecosystem: "docker-blob",
+				Version:   digest,
+			}, nil
+		}
 	}
 	return Resource{}, ErrUnclassified
 }
