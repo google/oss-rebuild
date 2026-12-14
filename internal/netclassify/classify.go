@@ -125,6 +125,9 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 	if !isValidHost(host) {
 		return Resource{}, ErrUnclean
 	}
+	if host == "registry.npmjs.org" || host == "registry.yarnpkg.com" {
+		rawPath = normalizeNPMScopedSlash(rawPath)
+	}
 	p, ok := CleanPath(rawPath)
 	if !ok {
 		return Resource{}, ErrUnclean
@@ -386,11 +389,50 @@ func parsePyPIFile(fname string) (string, string, error) {
 	}
 }
 
+// normalizeNPMScopedSlash decodes a single %2f or %2F separating an npm scope
+// from its package name, leaving remaining percent escapes to CleanPath.
+func normalizeNPMScopedSlash(rawPath string) string {
+	prefix := "/"
+	rest, ok := strings.CutPrefix(rawPath, "/-/npm/v1/attestations/")
+	if ok {
+		prefix = "/-/npm/v1/attestations/"
+	} else if rest, ok = strings.CutPrefix(rawPath, "/"); !ok {
+		return rawPath
+	}
+	if !strings.HasPrefix(rest, "@") {
+		return rawPath
+	}
+	head, tail, hasSlash := strings.Cut(rest, "/")
+	limit := len(head)
+	if at := strings.IndexByte(head[1:], '@'); at >= 0 {
+		limit = 1 + at
+	}
+	idx := strings.Index(head[:limit], "%2f")
+	if upper := strings.Index(head[:limit], "%2F"); upper >= 0 && (idx < 0 || upper < idx) {
+		idx = upper
+	}
+	if idx <= 1 {
+		return rawPath
+	}
+	decoded := prefix + head[:idx] + "/" + head[idx+3:]
+	if hasSlash {
+		decoded += "/" + tail
+	}
+	return decoded
+}
+
 func classifyNPM(host, p string) (Resource, error) {
 	trimmed := strings.TrimPrefix(p, "/")
 	trimmed = strings.TrimSuffix(trimmed, "/")
 	if trimmed == "" {
 		return Resource{}, ErrUnclassified
+	}
+	switch trimmed {
+	case "-/npm/v1/security/advisories/bulk", "-/npm/v1/security/audits", "-/npm/v1/security/audits/quick":
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "npm"}, nil
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "-/npm/v1/attestations/"); ok {
+		return classifyNPMAttestation(host, rest)
 	}
 	segs := strings.Split(trimmed, "/")
 	var pkg, unscoped string
@@ -411,6 +453,8 @@ func classifyNPM(host, p string) (Resource, error) {
 		rest = segs[1:]
 	}
 	switch len(rest) {
+	case 0:
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "npm", Package: pkg}, nil
 	case 1:
 		if rest[0] == "-" || !npmVersionOrTagRegex.MatchString(rest[0]) {
 			return Resource{}, ErrUnclassified
@@ -443,6 +487,26 @@ func classifyNPM(host, p string) (Resource, error) {
 	default:
 		return Resource{}, ErrUnclassified
 	}
+}
+
+func classifyNPMAttestation(host, rest string) (Resource, error) {
+	at := strings.LastIndexByte(rest, '@')
+	if at <= 0 || at == len(rest)-1 {
+		return Resource{}, ErrUnclassified
+	}
+	pkg, ver := rest[:at], rest[at+1:]
+	if !npmVersionRegex.MatchString(ver) {
+		return Resource{}, ErrUnclassified
+	}
+	if scoped, ok := strings.CutPrefix(pkg, "@"); ok {
+		scope, name, ok := strings.Cut(scoped, "/")
+		if !ok || !npmNameRegex.MatchString(scope) || !npmNameRegex.MatchString(name) {
+			return Resource{}, ErrUnclassified
+		}
+	} else if pkg == "-" || !npmNameRegex.MatchString(pkg) {
+		return Resource{}, ErrUnclassified
+	}
+	return Resource{Kind: KindMetadata, Host: host, Ecosystem: "npm", Package: pkg, Version: ver}, nil
 }
 
 func classifyCratesAPI(host, p string) (Resource, error) {
