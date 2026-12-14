@@ -254,6 +254,8 @@ type RebuildPackageRequest struct {
 	OverwriteMode     OverwriteMode     `form:""`
 	ExecutionHint     ExecutionHint     `form:""`
 	SizeHint          SizeHint          `form:""`
+	AgentSessionID    string            `form:""`
+	AgentIterationID  string            `form:""`
 }
 
 // ExecutionHint describes the preferred execution mode for a rebuild.
@@ -294,6 +296,12 @@ func (r RebuildPackageRequest) Validate() error {
 	}
 	if r.Artifact == "" {
 		return errors.New("artifact must not be empty")
+	}
+	if (r.AgentSessionID == "") != (r.AgentIterationID == "") {
+		return errors.New("agent_session_id and agent_iteration_id must be set together")
+	}
+	if r.AgentSessionID != "" && r.UseRepoDefinition {
+		return errors.New("agent promotion cannot be combined with use_repo_definition")
 	}
 	if r.Ecosystem == rebuild.Debian {
 		if err := validateDebianVersion(r.Version); err != nil {

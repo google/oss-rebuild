@@ -62,6 +62,9 @@ type ServiceInternalParams struct {
 
 // RebuildParams defines the external parameters required for a rebuild operation.
 type RebuildParams struct {
+	// AgentRunID identifies the agent run that produced a promoted strategy.
+	// NOTE: Holds schema.AgentSession.ID, not schema.AgentSession.RunID.
+	AgentRunID string `json:"agentRunId,omitempty"`
 	// Artifact is the URI or identifier of the artifact to rebuild
 	Artifact string `json:"artifact"`
 	// BuildConfigSource contains optional build configuration source information

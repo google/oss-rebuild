@@ -53,6 +53,7 @@ be the upstream artifact, and the rebuild result.
 | `buildConfigSource.repository` | The repo URL from which the build definition was read.                                                   |
 | `buildConfigSource.ref`        | The repo ref from which the build definition was read.                                                   |
 | `buildConfigSource.path`       | The repo relpath from which the build definition was read.                                               |
+| `agentRunId`                   | The ID of the agent run that produced the build strategy. _NOTE: Only for agent-generated strategies_    |
 
 Example:
 

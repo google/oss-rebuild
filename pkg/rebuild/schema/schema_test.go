@@ -630,3 +630,61 @@ func TestAgentCreateRequest_Validate(t *testing.T) {
 		})
 	}
 }
+
+func TestRebuildPackageRequest_Validate(t *testing.T) {
+	base := RebuildPackageRequest{
+		Ecosystem: rebuild.NPM,
+		Package:   "lodash",
+		Version:   "4.17.21",
+		Artifact:  "lodash-4.17.21.tgz",
+		ID:        "run-1",
+	}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*RebuildPackageRequest)
+		wantErr bool
+	}{
+		{
+			name:   "ValidWithoutAgent",
+			mutate: func(*RebuildPackageRequest) {},
+		},
+		{
+			name: "ValidWithAgentPromotion",
+			mutate: func(r *RebuildPackageRequest) {
+				r.AgentSessionID = "s1"
+				r.AgentIterationID = "it1"
+			},
+		},
+		{
+			name: "MissingIterationID",
+			mutate: func(r *RebuildPackageRequest) {
+				r.AgentSessionID = "s1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "MissingSessionID",
+			mutate: func(r *RebuildPackageRequest) {
+				r.AgentIterationID = "it1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "AgentWithUseRepoDefinition",
+			mutate: func(r *RebuildPackageRequest) {
+				r.AgentSessionID = "s1"
+				r.AgentIterationID = "it1"
+				r.UseRepoDefinition = true
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			tc.mutate(&req)
+			if err := req.Validate(); (err != nil) != tc.wantErr {
+				t.Errorf("Validate() error = %v, wantErr = %t", err, tc.wantErr)
+			}
+		})
+	}
+}

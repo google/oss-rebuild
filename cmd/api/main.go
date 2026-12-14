@@ -119,6 +119,8 @@ func RebuildPackageInit(ctx context.Context) (*apiservice.RebuildPackageDeps, er
 		return nil, errors.Wrap(err, "creating firestore client")
 	}
 	d.Attempts = db.NewFirestoreAttempts(firestoreClient)
+	d.Sessions = db.NewFirestoreSessions(firestoreClient)
+	d.Iterations = db.NewFirestoreIterations(firestoreClient)
 	d.Signer, d.Verifier, err = makeKMSSignerVerifier(ctx, *signingKeyVersion)
 	if err != nil {
 		return nil, errors.Wrap(err, "creating signer/verifier")

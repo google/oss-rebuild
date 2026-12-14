@@ -71,7 +71,7 @@ func TestCreateAttestations(t *testing.T) {
 		serviceLoc := rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "v0.0.0-202501010000-feeddeadbeef00"}
 		prebuildLoc := rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "v0.0.0-202401010000-feeddeadbeef99"}
 		buildDefLoc := rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "b33eec7134eff8a16cb902b80e434de58bf37e2c", Dir: "definitions/cratesio/bytes/1.0.0/bytes-1.0.0.crate/build.yaml"}
-		eqStmt, buildStmt, err := CreateAttestations(ctx, target, &defn, strategy, "test-id", rbSummary, upSummary, metadata, serviceLoc, prebuildLoc, buildDefLoc, rebuild.PrebuildConfig{Bucket: "test-bucket", Dir: "test-dir", Auth: true}, schema.OverwriteMode(""))
+		eqStmt, buildStmt, err := CreateAttestations(ctx, target, &defn, strategy, "test-id", rbSummary, upSummary, metadata, serviceLoc, prebuildLoc, buildDefLoc, rebuild.PrebuildConfig{Bucket: "test-bucket", Dir: "test-dir", Auth: true}, schema.OverwriteMode(""), "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -241,6 +241,44 @@ func TestCreateAttestations(t *testing.T) {
 }`
 		if diff := cmp.Diff(buildBytes.String(), expectedBuildStmt); diff != "" {
 			t.Fatalf("Unexpected buildStmt: %v", diff)
+		}
+	})
+	t.Run("AgentRunID", func(t *testing.T) {
+		metadata := rebuild.NewFilesystemAssetStore(memfs.New())
+		{
+			w := must(metadata.Writer(ctx, rebuild.DockerfileAsset.For(target)))
+			must(w.Write([]byte("FROM alpine:latest\n")))
+			orDie(w.Close())
+		}
+		{
+			w := must(metadata.Writer(ctx, rebuild.BuildInfoAsset.For(target)))
+			must(w.Write(must(json.Marshal(buildInfo))))
+			orDie(w.Close())
+		}
+		strategy := &rebuild.ManualStrategy{
+			Location:   rebuild.Location{Repo: "https://github.com/foo/bar", Ref: "0beec7b5ea3f0fdbc95d0dd47f3c5bc275da8a33"},
+			Build:      "echo build",
+			OutputPath: "foo/bar",
+		}
+		serviceLoc := rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "v0.0.0-20250101000000-feeddeadbeef"}
+		prebuildLoc := rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "v0.0.0-20240101000000-feeddeadbeef"}
+		const sessionID = "019b77c0-0000-7000-8000-000000000001"
+		_, buildStmt, err := CreateAttestations(ctx, target, nil, strategy, "test-id", rbSummary, upSummary, metadata, serviceLoc, prebuildLoc, rebuild.Location{}, rebuild.PrebuildConfig{Bucket: "test-bucket"}, schema.OverwriteMode(""), sessionID)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		want := map[string]any{
+			"agentRunId": sessionID,
+			"artifact":   "bytes-1.0.0.crate",
+			"ecosystem":  "cratesio",
+			"package":    "bytes",
+			"version":    "1.0.0",
+		}
+		if diff := cmp.Diff(want, buildStmt.Predicate.BuildDefinition.ExternalParameters); diff != "" {
+			t.Errorf("externalParameters diff (-want +got):\n%s", diff)
+		}
+		if got := len(buildStmt.Predicate.BuildDefinition.ResolvedDependencies); got != 2 {
+			t.Errorf("len(resolvedDependencies) = %d, want 2 (source and image only)", got)
 		}
 	})
 }
