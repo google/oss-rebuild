@@ -888,6 +888,13 @@ func TestClassifyRequest(t *testing.T) {
 			path:   "/alpine/v3.21/main/x86_64/APKINDEX.tar.gz",
 			want:   Resource{Kind: KindMetadata, Host: "dl-cdn.alpinelinux.org", Ecosystem: "alpine"},
 		},
+		{
+			name:   "UbuntuSecurityDeb",
+			scheme: "http",
+			host:   "security.ubuntu.com",
+			path:   "/ubuntu/pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3.5_amd64.deb",
+			want:   Resource{Kind: KindArtifact, Host: "security.ubuntu.com", Ecosystem: "deb", Package: "libssl3t64", Version: "3.0.13-0ubuntu3.5", PURL: "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.5"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ClassifyRequest(tc.scheme, tc.host, tc.path)
