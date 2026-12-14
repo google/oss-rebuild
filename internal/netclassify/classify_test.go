@@ -874,6 +874,20 @@ func TestClassifyRequest(t *testing.T) {
 			path:    "/registry-v2/docker/registry/v2/",
 			wantErr: ErrUnclassified,
 		},
+		{
+			name:   "AlpineHyphenatedPackage",
+			scheme: "https",
+			host:   "dl-cdn.alpinelinux.org",
+			path:   "/alpine/v3.21/main/x86_64/ncurses-terminfo-base-6.5_p20241006-r3.apk",
+			want:   Resource{Kind: KindArtifact, Host: "dl-cdn.alpinelinux.org", Ecosystem: "alpine", Package: "ncurses-terminfo-base", Version: "6.5_p20241006-r3", PURL: "pkg:alpine/ncurses-terminfo-base@6.5_p20241006-r3"},
+		},
+		{
+			name:   "AlpineIndex",
+			scheme: "https",
+			host:   "dl-cdn.alpinelinux.org",
+			path:   "/alpine/v3.21/main/x86_64/APKINDEX.tar.gz",
+			want:   Resource{Kind: KindMetadata, Host: "dl-cdn.alpinelinux.org", Ecosystem: "alpine"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ClassifyRequest(tc.scheme, tc.host, tc.path)
