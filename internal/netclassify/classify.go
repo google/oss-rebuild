@@ -96,6 +96,44 @@ var (
 	astralPythonReleaseRegex = regexp.MustCompile(`^/github/python-build-standalone/releases/download/[0-9A-Za-z._+-]+/cpython-[0-9A-Za-z._+-]+\.tar\.(?:gz|zst)$`)
 	rubyGemsCLITarballRegex  = regexp.MustCompile(`^/rubygems/rubygems-[0-9][0-9A-Za-z._-]*\.tgz$`)
 	yarnBerryCLIRegex        = regexp.MustCompile(`^/[0-9A-Za-z._+-]+/packages/yarnpkg-cli/bin/yarn\.js$`)
+
+	rubyBuilderReleaseRegex           = regexp.MustCompile(`^/ruby/ruby-builder/releases/download/(?:j?ruby-[0-9A-Za-z._-]+|toolcache)/j?ruby-[A-Za-z0-9._-]+\.tar\.gz$`)
+	pythonBuildStandaloneReleaseRegex = regexp.MustCompile(`^/astral-sh/python-build-standalone/releases/download/[0-9A-Za-z._+-]+/cpython-[0-9A-Za-z._+-]+\.tar\.(?:gz|zst)$`)
+	temurinReleaseRegex               = regexp.MustCompile(`^/adoptium/temurin(?:8|11|16|17|18|19|20|21|22|23|24|25|26|27)-binaries/releases/download/[0-9A-Za-z._+-]+/OpenJDK[0-9]+U?-(?:jdk|jre)_[0-9A-Za-z._-]+\.(?:tar\.gz|zip)$`)
+	adoptOpenJDKReleaseRegex          = regexp.MustCompile(`^/AdoptOpenJDK/openjdk(?:8|9|10|11|12|13|14|15|16)-binaries/releases/download/[0-9A-Za-z._+-]+/OpenJDK[0-9]+U?-(?:jdk|jre)_[0-9A-Za-z._-]+\.(?:tar\.gz|zip)$`)
+	gradleDistReleaseRegex            = regexp.MustCompile(`^/gradle/gradle-distributions/releases/download/[0-9A-Za-z._+-]+/gradle-[0-9A-Za-z._-]+\.zip$`)
+	toolchainReleaseAssetRegex        = regexp.MustCompile(`^/github-production-release-asset/(?P<id>[0-9]+)/[A-Za-z0-9._-]+$`)
+	// GitHub repository IDs for official toolchain release assets mapped to their
+	// language ecosystem. CDN paths use opaque asset IDs, so matching is scoped
+	// to the repository while the initial github.com request filters by filename.
+	toolchainReleaseAssetEcosystem = map[string]string{
+		"162334160":  "pypi",     // astral-sh/python-build-standalone
+		"231106057":  "rubygems", // ruby/ruby-builder
+		"696192900":  "maven",    // gradle/gradle-distributions
+		"140418865":  "maven",    // AdoptOpenJDK/openjdk8-binaries
+		"140418933":  "maven",    // AdoptOpenJDK/openjdk9-binaries
+		"140418978":  "maven",    // AdoptOpenJDK/openjdk10-binaries
+		"140419044":  "maven",    // AdoptOpenJDK/openjdk11-binaries
+		"172940752":  "maven",    // AdoptOpenJDK/openjdk12-binaries
+		"194880173":  "maven",    // AdoptOpenJDK/openjdk13-binaries
+		"233878254":  "maven",    // AdoptOpenJDK/openjdk14-binaries
+		"233878865":  "maven",    // AdoptOpenJDK/openjdk15-binaries
+		"271810455":  "maven",    // AdoptOpenJDK/openjdk16-binaries
+		"372924428":  "maven",    // adoptium/temurin8-binaries
+		"372924883":  "maven",    // adoptium/temurin11-binaries
+		"372925054":  "maven",    // adoptium/temurin16-binaries
+		"372925194":  "maven",    // adoptium/temurin17-binaries
+		"376085653":  "maven",    // adoptium/temurin18-binaries
+		"437830137":  "maven",    // adoptium/temurin19-binaries
+		"511033637":  "maven",    // adoptium/temurin20-binaries
+		"602574963":  "maven",    // adoptium/temurin21-binaries
+		"677419466":  "maven",    // adoptium/temurin22-binaries
+		"730108868":  "maven",    // adoptium/temurin23-binaries
+		"816881012":  "maven",    // adoptium/temurin24-binaries
+		"901810329":  "maven",    // adoptium/temurin25-binaries
+		"1037202110": "maven",    // adoptium/temurin26-binaries
+		"1128371582": "maven",    // adoptium/temurin27-binaries
+	}
 )
 
 // misc
@@ -198,6 +236,9 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 	case "archive.ubuntu.com", "security.ubuntu.com":
 		return classifyDeb(host, p, "ubuntu", "/ubuntu/")
 	case "github.com":
+		if eco, ok := githubToolchainEcosystem(p); ok {
+			return Resource{Kind: KindToolchain, Host: host, Ecosystem: eco}, nil
+		}
 		return classifyGitHub(host, p)
 	case "api.github.com":
 		// Match only branch refs because GitHub resolves fork commits by SHA.
@@ -208,6 +249,13 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 	case "raw.githubusercontent.com":
 		if m := rawCratesIndexPrefixRegex.FindStringSubmatch(p); m != nil {
 			return classifyIndexCrates(host, m[rawCratesIndexPrefixRegex.SubexpIndex("rest")])
+		}
+		return Resource{}, ErrUnclassified
+	case "release-assets.githubusercontent.com":
+		if m := toolchainReleaseAssetRegex.FindStringSubmatch(p); m != nil {
+			if eco, ok := toolchainReleaseAssetEcosystem[m[toolchainReleaseAssetRegex.SubexpIndex("id")]]; ok {
+				return Resource{Kind: KindToolchain, Host: host, Ecosystem: eco}, nil
+			}
 		}
 		return Resource{}, ErrUnclassified
 	default:
@@ -868,6 +916,19 @@ func classifyGitHub(host, p string) (Resource, error) {
 		}, nil
 	default:
 		return Resource{}, ErrUnclassified
+	}
+}
+
+func githubToolchainEcosystem(p string) (string, bool) {
+	switch {
+	case rubyBuilderReleaseRegex.MatchString(p):
+		return "rubygems", true
+	case pythonBuildStandaloneReleaseRegex.MatchString(p):
+		return "pypi", true
+	case temurinReleaseRegex.MatchString(p), adoptOpenJDKReleaseRegex.MatchString(p), gradleDistReleaseRegex.MatchString(p):
+		return "maven", true
+	default:
+		return "", false
 	}
 }
 
