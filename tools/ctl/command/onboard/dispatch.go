@@ -55,14 +55,15 @@ func dispatchHandler(ctx context.Context, cfg dispatchConfig, deps *Deps) (*act.
 		return nil, err
 	}
 	d := &dispatch.Dispatcher{
-		Err:       deps.IO.Err,
-		Campaigns: db.NewFirestoreCampaigns(fire),
-		Budgets:   db.NewFirestoreBudgets(fire),
-		Attempts:  db.NewFirestoreAttempts(fire),
-		Sessions:  db.NewFirestoreSessions(fire),
-		Create:    api.Stub[schema.RebuildPackageRequest, longrunning.Operation[schema.Verdict]](client, apiURL.JoinPath("rebuild", "op", "create")),
-		Agent:     api.Stub[schema.AgentCreateRequest, schema.AgentCreateResponse](client, apiURL.JoinPath("agent")),
-		Config:    cfg.Pass,
+		Err:        deps.IO.Err,
+		Campaigns:  db.NewFirestoreCampaigns(fire),
+		Budgets:    db.NewFirestoreBudgets(fire),
+		Attempts:   db.NewFirestoreAttempts(fire),
+		Sessions:   db.NewFirestoreSessions(fire),
+		Iterations: db.NewFirestoreIterations(fire),
+		Create:     api.Stub[schema.RebuildPackageRequest, longrunning.Operation[schema.Verdict]](client, apiURL.JoinPath("rebuild", "op", "create")),
+		Agent:      api.Stub[schema.AgentCreateRequest, schema.AgentCreateResponse](client, apiURL.JoinPath("agent")),
+		Config:     cfg.Pass,
 	}
 	list := func(ctx context.Context) ([]scheduler.Campaign, error) { return db.ListActiveCampaigns(ctx, fire) }
 	inflight := func(ctx context.Context) ([]scheduler.Campaign, error) { return db.ListInFlightCampaigns(ctx, fire) }

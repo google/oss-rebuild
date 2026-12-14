@@ -230,21 +230,32 @@ func queryCampaigns(a Analytics) (map[string]*CoverageEco, error) {
 	byEco := map[string]*CoverageEco{}
 	// The last column counts the campaigns the agent stage attested with a
 	// strategy the agent proposed or handed off, as the session's WonBy
-	// records. The CASE reads a session only for a campaign the agent stage
-	// attested, since a session's record is large.
+	// records. Promoted agent wins finish at replay with last_session cleared,
+	// so they read PromotedSession and count under the agent stage. The CASE
+	// reads a session only for those campaigns, since a session's record is
+	// large.
 	// NOTE: A session from before WonBy counts when it reproduced after its
 	// first iteration or with a flow or manual strategy, which inference
 	// never writes.
 	err := forEachRow(a, `
-		SELECT c.ecosystem, c.state, c.stage, count(*),
-			sum(CASE WHEN c.state = 'DONE' AND c.stage = 'agent' AND coalesce(
-				(SELECT nullif(s.won_by, '') FROM agent_sessions s WHERE s.session_id = c.last_session),
+		WITH resolved AS (
+			SELECT c.ecosystem, c.state, c.stage,
+				CASE
+					WHEN c.state = 'DONE' AND c.stage = 'agent' THEN nullif(c.last_session, '')
+					WHEN c.state = 'DONE' AND c.stage = 'replay' THEN nullif(json_extract(c.raw, '$.PromotedSession'), '')
+				END AS agent_session
+			FROM campaigns c)
+		SELECT r.ecosystem, r.state,
+			CASE WHEN r.agent_session IS NOT NULL THEN 'agent' ELSE r.stage END,
+			count(*),
+			sum(CASE WHEN r.agent_session IS NOT NULL AND coalesce(
+				(SELECT nullif(s.won_by, '') FROM agent_sessions s WHERE s.session_id = r.agent_session),
 				CASE WHEN EXISTS (
 					SELECT 1 FROM agent_iterations i
-					WHERE i.session_id = c.last_session AND i.status = 'SUCCESS' AND (i.number >= 2
+					WHERE i.session_id = r.agent_session AND i.status = 'SUCCESS' AND (i.number >= 2
 						OR json_extract(i.raw, '$.Strategy.flow') IS NOT NULL
 						OR json_extract(i.raw, '$.Strategy.manual') IS NOT NULL)) THEN 'agent' END) = 'agent' THEN 1 ELSE 0 END)
-		FROM campaigns c
+		FROM resolved r
 		GROUP BY 1, 2, 3`,
 		func(stmt *sqlite3.Stmt) error {
 			name := stmt.ColumnText(0)

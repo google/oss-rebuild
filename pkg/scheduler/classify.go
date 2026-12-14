@@ -61,18 +61,24 @@ func IsOversize(message string) bool {
 	return false
 }
 
+// heldSignature marks a promoted agent replay stopped by policy before signing.
+const heldSignature = "agent promotion held:"
+
 // cachedSignatures mark an attempt that found an attestation already published.
 var cachedSignatures = []string{"alreadyexists", "already exists"}
 
 // ClassifyRebuild maps a rebuild attempt's status and message onto an
-// Outcome. Successes and attempts that found an existing attestation are
-// Attested. Cancellations and known infrastructure failures are Transient. A
-// repository refused for its size is Oversize. Everything else, notably a
-// content mismatch, is a Failure. Attempts that predate the status field
-// carry only a message, so an unspecified status with an empty message is
-// Attested.
+// Outcome. A promoted agent replay held by policy is Held. Successes and
+// attempts that found an existing attestation are Attested. Cancellations
+// and known infrastructure failures are Transient. A repository refused for
+// its size is Oversize. Everything else, notably a content mismatch, is a
+// Failure. Attempts that predate the status field carry only a message, so
+// an unspecified status with an empty message is Attested.
 func ClassifyRebuild(status schema.RebuildStatus, message string) Outcome {
 	msg := strings.ToLower(message)
+	if strings.Contains(msg, heldSignature) {
+		return OutcomeHeld
+	}
 	for _, s := range cachedSignatures {
 		if strings.Contains(msg, s) {
 			return OutcomeAttested

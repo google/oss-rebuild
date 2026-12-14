@@ -39,10 +39,11 @@ type fakeAPI struct {
 func newTestDispatcher(cfg Config, f *fakeAPI) *Dispatcher {
 	var mu sync.Mutex // launches run on workers
 	return &Dispatcher{
-		Campaigns: db.NewMemoryCampaigns(),
-		Budgets:   db.NewMemoryBudgets(),
-		Attempts:  db.NewMemoryAttempts(),
-		Sessions:  db.NewMemorySessions(),
+		Campaigns:  db.NewMemoryCampaigns(),
+		Budgets:    db.NewMemoryBudgets(),
+		Attempts:   db.NewMemoryAttempts(),
+		Sessions:   db.NewMemorySessions(),
+		Iterations: db.NewMemoryIterations(),
 		Create: func(ctx context.Context, r schema.RebuildPackageRequest) (*longrunning.Operation[schema.Verdict], error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -148,11 +149,11 @@ func TestPass(t *testing.T) {
 			wantSum: Summary{InflightBuilds: 1, Observed: 1, Approved: 1, Dispatched: 1},
 		},
 		{
-			name:     "CompletedSessionFinishes",
+			name:     "CompletedSessionWithoutIterationIsHeld",
 			campaign: inflight("p", scheduler.StageAgent, time.Minute),
 			session:  &schema.AgentSession{ID: "session-0", Status: schema.AgentSessionStatusCompleted, StopReason: schema.AgentCompleteReasonSuccess},
 			want: with(inflight("p", scheduler.StageAgent, time.Minute), func(c *scheduler.Campaign) {
-				c.State, c.Outcome, c.Updated = scheduler.StateDone, scheduler.OutcomeAttested, testNow
+				c.State, c.Outcome, c.TriageReason, c.Updated = scheduler.StateNeedsTriage, scheduler.OutcomeHeld, "agent build held for manual review", testNow
 			}),
 			wantSum: Summary{Observed: 1},
 		},
@@ -665,5 +666,90 @@ func TestPassHoldsBuildLaunchesAfterCapacityRejection(t *testing.T) {
 	sum = d.Pass(ctx, active, &budget)
 	if len(f.creates) != 3 || sum.Held != 0 {
 		t.Errorf("a new run launched %d builds, held %d; want 3, 0", len(f.creates), sum.Held)
+	}
+}
+
+func TestPassAgentPromotionAndHold(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeAPI{}
+	d := newTestDispatcher(Config{Batch: 10, MaxRetries: 3, InflightTimeout: time.Hour, Workers: 1}, f)
+	approved := inflight("good", scheduler.StageAgent, time.Minute)
+	approved.LastSession = "sess-good"
+	held := inflight("weird", scheduler.StageAgent, time.Minute)
+	held.LastSession = "sess-weird"
+	missing := inflight("gone", scheduler.StageAgent, time.Minute)
+	missing.LastSession = "sess-gone"
+	d.Campaigns.Upsert(ctx, approved)
+	d.Campaigns.Upsert(ctx, held)
+	d.Campaigns.Upsert(ctx, missing)
+	d.Sessions.Insert(ctx, schema.AgentSession{
+		ID: "sess-good", Status: schema.AgentSessionStatusCompleted,
+		StopReason: schema.AgentCompleteReasonSuccess, SuccessIteration: "it-good",
+		Target: approved.Target(),
+	})
+	d.Iterations.Insert(ctx, schema.AgentIteration{
+		ID: "it-good", SessionID: "sess-good", Status: schema.AgentIterationStatusSuccess,
+		PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+	})
+	d.Sessions.Insert(ctx, schema.AgentSession{
+		ID: "sess-weird", Status: schema.AgentSessionStatusCompleted,
+		StopReason: schema.AgentCompleteReasonSuccess, SuccessIteration: "it-weird",
+		Target: held.Target(),
+	})
+	d.Iterations.Insert(ctx, schema.AgentIteration{
+		ID: "it-weird", SessionID: "sess-weird", Status: schema.AgentIterationStatusSuccess,
+		PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusHeld, Reasons: []string{"unclassified_url:evil.example/a"}},
+	})
+	d.Sessions.Insert(ctx, schema.AgentSession{
+		ID: "sess-gone", Status: schema.AgentSessionStatusCompleted,
+		StopReason: schema.AgentCompleteReasonSuccess, SuccessIteration: "it-gone",
+		Target: missing.Target(),
+	})
+	d.Pass(ctx, []scheduler.Campaign{approved, held, missing}, new(scheduler.Budget))
+	gotGood, _ := d.Campaigns.Get(ctx, approved.Target())
+	if gotGood.Stage != scheduler.StageReplay || gotGood.State != scheduler.StateInFlight || gotGood.PromotedSession != "sess-good" || gotGood.PromotedIteration != "it-good" {
+		t.Errorf("approved campaign = %+v, want StageReplay INFLIGHT promoted from sess-good/it-good", gotGood)
+	}
+	if len(f.creates) != 1 || f.creates[0].AgentSessionID != "sess-good" || f.creates[0].AgentIterationID != "it-good" || !f.creates[0].UseNetworkProxy {
+		t.Errorf("replay creates = %+v, want 1 proxied promotion for sess-good/it-good", f.creates)
+	}
+	gotHeld, _ := d.Campaigns.Get(ctx, held.Target())
+	if gotHeld.State != scheduler.StateNeedsTriage || gotHeld.Outcome != scheduler.OutcomeHeld || gotHeld.TriageReason != "agent build held: unclassified_url:evil.example/a" {
+		t.Errorf("held campaign = %+v, want NEEDS_TRIAGE HELD with reasons", gotHeld)
+	}
+	gotMissing, _ := d.Campaigns.Get(ctx, missing.Target())
+	if gotMissing.State != scheduler.StateNeedsTriage || gotMissing.Outcome != scheduler.OutcomeHeld {
+		t.Errorf("missing iteration campaign = %+v, want NEEDS_TRIAGE HELD", gotMissing)
+	}
+}
+
+type failingIterations struct {
+	db.Iterations
+	err error
+}
+
+func (f failingIterations) Get(context.Context, db.IterationKey) (schema.AgentIteration, error) {
+	return schema.AgentIteration{}, f.err
+}
+
+func TestPassAgentIterationErrorLeavesInFlight(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeAPI{}
+	d := newTestDispatcher(Config{Batch: 10, MaxRetries: 3, InflightTimeout: time.Hour, Workers: 1}, f)
+	d.Iterations = failingIterations{Iterations: d.Iterations, err: errors.New("firestore unavailable")}
+	c := inflight("p", scheduler.StageAgent, time.Minute)
+	d.Campaigns.Upsert(ctx, c)
+	d.Sessions.Insert(ctx, schema.AgentSession{
+		ID: c.LastSession, Status: schema.AgentSessionStatusCompleted,
+		StopReason: schema.AgentCompleteReasonSuccess, SuccessIteration: "it-0",
+		Target: c.Target(),
+	})
+	sum := d.Pass(ctx, []scheduler.Campaign{c}, new(scheduler.Budget))
+	if sum.Observed != 0 || len(f.creates) != 0 {
+		t.Errorf("observed=%d creates=%d, want 0, 0", sum.Observed, len(f.creates))
+	}
+	got, _ := d.Campaigns.Get(ctx, c.Target())
+	if got.State != scheduler.StateInFlight || got.Outcome != scheduler.OutcomePending {
+		t.Errorf("campaign = %+v, want INFLIGHT pending", got)
 	}
 }

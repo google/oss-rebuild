@@ -163,7 +163,7 @@ type Dispatcher struct {
 	Budgets        db.Budgets
 	Attempts       db.Attempts
 	Sessions       db.Sessions
-	Iterations     db.Iterations  // seeds agents from sibling versions
+	Iterations     db.Iterations  // seeds agents and checks promotion approval
 	RepoMetrics    db.RepoMetrics // jumbo at JumboRepoBytes or more
 	JumboRepoBytes int64
 	Create         api.StubFn[schema.RebuildPackageRequest, longrunning.Operation[schema.Verdict]]
@@ -541,6 +541,13 @@ func (d *Dispatcher) observe(ctx context.Context, c scheduler.Campaign, budget *
 	next, err := d.transition(ctx, c, scheduler.StateInFlight, func(cur *scheduler.Campaign) {
 		*cur = scheduler.Tick(*cur, r.outcome, d.Config.MaxRetries, d.Now)
 		cur.Jumbo = cur.Jumbo || jumbo
+		if r.outcome == scheduler.OutcomePromoted {
+			cur.PromotedSession = r.promotedSession
+			cur.PromotedIteration = r.promotedIteration
+		}
+		if r.triageReason != "" && cur.State == scheduler.StateNeedsTriage {
+			cur.TriageReason = r.triageReason
+		}
 	})
 	if err != nil {
 		return c, false
@@ -564,10 +571,13 @@ func (d *Dispatcher) needsJumbo(ctx context.Context, repo string) bool {
 
 // result is the terminal result of a campaign's last dispatch.
 type result struct {
-	outcome  scheduler.Outcome
-	spend    scheduler.Spend // what the dispatch incurred
-	repo     string          // the build attempt's strategy repo
-	capacity bool            // a full service turned the build away
+	outcome           scheduler.Outcome
+	spend             scheduler.Spend // what the dispatch incurred
+	repo              string          // the build attempt's strategy repo
+	capacity          bool            // a full service turned the build away
+	promotedSession   string          // approved agent session promoted to StageReplay
+	promotedIteration string          // approved agent iteration promoted to StageReplay
+	triageReason      string          // optional override when transitioning to StateNeedsTriage
 }
 
 // outcome reads the terminal result of the campaign's last dispatch. The
@@ -584,6 +594,26 @@ func (d *Dispatcher) outcome(ctx context.Context, c scheduler.Campaign) (result,
 		}
 		if scheduler.IsOversize(s.Summary) {
 			r.outcome = scheduler.OutcomeOversize
+		} else if r.outcome == scheduler.OutcomeAttested {
+			r.outcome = scheduler.OutcomeHeld
+			if s.SuccessIteration == "" {
+				return r, true
+			}
+			it, ierr := d.Iterations.Get(ctx, db.IterationKey{SessionID: s.ID, ID: s.SuccessIteration})
+			if errors.Is(ierr, db.ErrNotFound) {
+				return r, true
+			}
+			if ierr != nil {
+				fmt.Fprintf(d.errw(), "reading iteration %s/%s: %v\n", s.ID, s.SuccessIteration, ierr)
+				return result{}, false
+			}
+			if it.Status == schema.AgentIterationStatusSuccess && it.PolicyResult != nil && it.PolicyResult.Status == schema.PolicyStatusApproved {
+				r.outcome = scheduler.OutcomePromoted
+				r.promotedSession = s.ID
+				r.promotedIteration = it.ID
+			} else if it.PolicyResult != nil && len(it.PolicyResult.Reasons) > 0 {
+				r.triageReason = "agent build held: " + strings.Join(it.PolicyResult.Reasons, ", ")
+			}
 		}
 		return r, true
 	}
@@ -729,6 +759,24 @@ const inferBuildTimeout = time.Hour
 // model and return the session id the outcome is later read from.
 func (d *Dispatcher) start(ctx context.Context, c scheduler.Campaign, model string) (string, error) {
 	switch c.Stage {
+	case scheduler.StageReplay:
+		if c.PromotedSession == "" || c.PromotedIteration == "" {
+			return "", errors.New("replay stage requires a promoted agent iteration")
+		}
+		_, err := d.Create(ctx, schema.RebuildPackageRequest{
+			Ecosystem:        rebuild.Ecosystem(c.Ecosystem),
+			Package:          c.Package,
+			Version:          c.Version,
+			Artifact:         c.Artifact,
+			ID:               c.LastRunID,
+			ExecutionHint:    schema.ExtendedExecution,
+			UseNetworkProxy:  true,
+			AgentSessionID:   c.PromotedSession,
+			AgentIterationID: c.PromotedIteration,
+			BuildTimeout:     inferBuildTimeout,
+			SizeHint:         sizeHint(c),
+		})
+		return "", err
 	case scheduler.StageInfer:
 		_, err := d.Create(ctx, schema.RebuildPackageRequest{
 			Ecosystem:     rebuild.Ecosystem(c.Ecosystem),

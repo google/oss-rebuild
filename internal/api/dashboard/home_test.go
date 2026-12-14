@@ -27,7 +27,7 @@ func homeFixture(t *testing.T) memAnalytics {
 		`ALTER TABLE agent_sessions ADD COLUMN raw TEXT`,
 		// d gave up at two versions, the lower scored one hidden. g failed.
 		`UPDATE campaigns SET outcome = 'GAVE_UP', score = 0.5, last_session = 's-d1' WHERE package = 'd'`,
-		`INSERT INTO campaigns VALUES ('npm', 'd', '2', 'd.tgz', 'NEEDS_TRIAGE', 'agent', 's-d2', 'GAVE_UP', 0.4), ('npm', 'g', '1', 'g.tgz', 'NEEDS_TRIAGE', 'agent', 's-g', 'FAILURE', 0.9)`,
+		`INSERT INTO campaigns VALUES ('npm', 'd', '2', 'd.tgz', 'NEEDS_TRIAGE', 'agent', 's-d2', '{}', 'GAVE_UP', 0.4), ('npm', 'g', '1', 'g.tgz', 'NEEDS_TRIAGE', 'agent', 's-g', '{}', 'FAILURE', 0.9)`,
 		`INSERT INTO agent_sessions VALUES
 			('s-d1', NULL, '{"ID":"s-d1","Target":{"Ecosystem":"npm","Package":"d","Version":"1","Artifact":"d.tgz"},"Status":"COMPLETED","StopReason":"GAVE_UP","Summary":"Gave up: The lockfile is untracked.","Created":"2026-08-31T08:00:00Z"}'),
 			('s-d2', NULL, '{"ID":"s-d2"}'), ('s-g', NULL, '{"ID":"s-g"}')`,
@@ -62,8 +62,8 @@ func TestLoadHome(t *testing.T) {
 		}},
 		Activity: coverageOverview.Activity,
 		Campaigns: []CoverageEco{{
-			Ecosystem: "npm", HasQueue: true, Queued: 1, InFlight: 1, NeedsTriage: 3, Done: 4,
-			DoneByStage: []StageDone{{Stage: scheduler.StageReplay, Done: 1}, {Stage: scheduler.StageInfer}, {Stage: scheduler.StageAgent, Done: 3, LLMDone: 1}},
+			Ecosystem: "npm", HasQueue: true, Queued: 1, InFlight: 1, NeedsTriage: 3, Done: 5,
+			DoneByStage: []StageDone{{Stage: scheduler.StageReplay, Done: 1}, {Stage: scheduler.StageInfer}, {Stage: scheduler.StageAgent, Done: 4, LLMDone: 2}},
 		}},
 		Attention: []SessionView{NewSessionView(gaveUp)},
 		GaveUp:    1,
@@ -112,8 +112,8 @@ func TestIndexRendersHome(t *testing.T) {
 		`data-chart="columns"`, `data-k="needs triage"`, `style="width: 100.0%"`,
 		`href="/session/s-d1"`, `The lockfile is untracked.`, `<b>1</b> packages with a give-up`,
 		// The replay, the inference-won, and the seed-won agent sessions are
-		// inference's, the flow strategy the agent's.
-		`data-v="3" data-k="attested by inference"`, `data-v="1" data-k="attested by the agent"`,
+		// inference's, the flow strategy and promoted replay the agent's.
+		`data-v="3" data-k="attested by inference"`, `data-v="2" data-k="attested by the agent"`,
 	} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("rendered index lacks %s", want)

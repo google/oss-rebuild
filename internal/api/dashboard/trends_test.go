@@ -23,13 +23,13 @@ func coverageFixture(t *testing.T) memAnalytics {
 		`INSERT INTO signal_coverage VALUES ('npm', 300, 100.0, 13, 3.0, 11, 2.8, 9, 2.5, 1, 1, 1, 0.025, ''), ('pypi', 4000, 100.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0, 0.0, '')`,
 		`CREATE TABLE snapshot_meta (built_at TEXT, watermark TEXT, source_project TEXT, tool_version TEXT)`,
 		`INSERT INTO snapshot_meta VALUES ('2026-08-31T23:02:00.000Z', '2026-08-31T23:00:00.000Z', '', '')`,
-		`CREATE TABLE campaigns (ecosystem TEXT, package TEXT, version TEXT, artifact TEXT, state TEXT, stage TEXT, last_session TEXT)`,
-		`INSERT INTO campaigns VALUES ('npm', 'a', '1', 'a.tgz', 'DONE', 'replay', ''), ('npm', 'b', '1', 'b.tgz', 'DONE', 'agent', 's-llm'), ('npm', 'c', '1', 'c.tgz', 'QUEUED', 'infer', ''), ('npm', 'd', '1', 'd.tgz', 'NEEDS_TRIAGE', 'agent', ''), ('npm', 'e', '1', 'e.tgz', 'INFLIGHT', 'replay', ''), ('npm', 'f', '1', 'f.tgz', 'DONE', 'agent', 's-inf'), ('npm', 'g', '1', 'g.tgz', 'DONE', 'agent', 's-seed')`,
+		`CREATE TABLE campaigns (ecosystem TEXT, package TEXT, version TEXT, artifact TEXT, state TEXT, stage TEXT, last_session TEXT, raw TEXT)`,
+		`INSERT INTO campaigns VALUES ('npm', 'a', '1', 'a.tgz', 'DONE', 'replay', '', '{}'), ('npm', 'b', '1', 'b.tgz', 'DONE', 'agent', 's-llm', '{}'), ('npm', 'c', '1', 'c.tgz', 'QUEUED', 'infer', '', '{}'), ('npm', 'd', '1', 'd.tgz', 'NEEDS_TRIAGE', 'agent', '', '{}'), ('npm', 'e', '1', 'e.tgz', 'INFLIGHT', 'replay', '', '{}'), ('npm', 'f', '1', 'f.tgz', 'DONE', 'agent', 's-inf', '{}'), ('npm', 'g', '1', 'g.tgz', 'DONE', 'agent', 's-seed', '{}'), ('npm', 'h', '1', 'h.tgz', 'DONE', 'replay', '', '{"PromotedSession":"s-prom"}')`,
 		// s-llm and s-inf predate WonBy and won at their first iteration, so
 		// the strategy that won tells them apart. s-seed records that a
 		// sibling version's seed won it, though the seed is a flow strategy.
 		`CREATE TABLE agent_sessions (session_id TEXT, won_by TEXT)`,
-		`INSERT INTO agent_sessions VALUES ('s-llm', ''), ('s-inf', ''), ('s-seed', 'seed')`,
+		`INSERT INTO agent_sessions VALUES ('s-llm', ''), ('s-inf', ''), ('s-seed', 'seed'), ('s-prom', 'agent')`,
 		`CREATE TABLE agent_iterations (session_id TEXT, number INT, status TEXT, raw TEXT)`,
 		`INSERT INTO agent_iterations VALUES ('s-llm', 1, 'SUCCESS', '{"Strategy": {"flow": {}}}'), ('s-inf', 1, 'SUCCESS', '{"Strategy": {"npm_pack_build": {}}}'), ('s-seed', 1, 'SUCCESS', '{"Strategy": {"flow": {}}}')`,
 		`CREATE TABLE package_stats (ecosystem TEXT, package TEXT, ever_built INT)`,
@@ -85,8 +85,8 @@ var coverageOverview = &Overview{
 func TestCoveragePage(t *testing.T) {
 	npm := CoverageEco{
 		Ecosystem: "npm", HasScope: true, InScope: 13, Attempted: 11, Reproduced: 9, SuccessPct: 81, WeightedPct: 89,
-		HasQueue: true, Queued: 1, InFlight: 1, Done: 4, NeedsTriage: 1,
-		DoneByStage: []StageDone{{Stage: scheduler.StageReplay, Done: 1}, {Stage: scheduler.StageInfer}, {Stage: scheduler.StageAgent, Done: 3, LLMDone: 1}},
+		HasQueue: true, Queued: 1, InFlight: 1, Done: 5, NeedsTriage: 1,
+		DoneByStage: []StageDone{{Stage: scheduler.StageReplay, Done: 1}, {Stage: scheduler.StageInfer}, {Stage: scheduler.StageAgent, Done: 4, LLMDone: 2}},
 	}
 	pypi := CoverageEco{Ecosystem: "pypi", HasScope: true}
 	for _, tc := range []struct {
