@@ -91,6 +91,13 @@ var (
 	debMetadataRegex = regexp.MustCompile(`^dists/[A-Za-z0-9._/-]+/(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[A-Za-z0-9._-]*|Translation[A-Za-z0-9._-]*|by-hash/(?:SHA256|SHA512|SHA1|MD5Sum)/[a-f0-9]+)$`)
 )
 
+// Toolchains
+var (
+	astralPythonReleaseRegex = regexp.MustCompile(`^/github/python-build-standalone/releases/download/[0-9A-Za-z._+-]+/cpython-[0-9A-Za-z._+-]+\.tar\.(?:gz|zst)$`)
+	rubyGemsCLITarballRegex  = regexp.MustCompile(`^/rubygems/rubygems-[0-9][0-9A-Za-z._-]*\.tgz$`)
+	yarnBerryCLIRegex        = regexp.MustCompile(`^/[0-9A-Za-z._+-]+/packages/yarnpkg-cli/bin/yarn\.js$`)
+)
+
 // misc
 var (
 	// pathEscapeReplacer decodes the only non-delimiter percent escapes seen in
@@ -111,10 +118,11 @@ var (
 type Kind string
 
 const (
-	KindArtifact Kind = "artifact"
-	KindMetadata Kind = "metadata"
-	KindAuth     Kind = "auth"
-	KindGit      Kind = "git"
+	KindArtifact  Kind = "artifact"
+	KindMetadata  Kind = "metadata"
+	KindAuth      Kind = "auth"
+	KindGit       Kind = "git"
+	KindToolchain Kind = "toolchain"
 )
 
 // Resource describes a request recognized by ClassifyRequest.
@@ -210,13 +218,14 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 			}
 			return Resource{}, ErrUnclassified
 		}
-		return Resource{}, ErrUnclassified
+		return classifyToolchain(host, p)
 	}
 }
 
 // ClassifyURL parses rawURL and returns the package URL for downloadable
-// dependencies, ErrSkipped for recognized metadata and auth endpoints, and the
-// underlying ClassifyRequest error otherwise. Query strings are ignored.
+// dependencies, ErrSkipped for recognized metadata, auth, and toolchain
+// endpoints, and the underlying ClassifyRequest error otherwise. Query strings
+// are ignored.
 func ClassifyURL(rawURL string) (string, error) {
 	if strings.Contains(rawURL, "#") {
 		return "", ErrUnclean
@@ -238,7 +247,7 @@ func ClassifyURL(rawURL string) (string, error) {
 			return res.PURL, nil
 		}
 		return "", ErrSkipped
-	case KindMetadata, KindAuth:
+	case KindMetadata, KindAuth, KindToolchain:
 		return "", ErrSkipped
 	default:
 		return "", ErrUnclassified
@@ -768,6 +777,9 @@ func classifyRubyGems(host, p string) (Resource, error) {
 			}, nil
 		}
 	}
+	if host == "rubygems.org" && rubyGemsCLITarballRegex.MatchString(p) {
+		return Resource{Kind: KindToolchain, Host: host, Ecosystem: "rubygems"}, nil
+	}
 	return Resource{}, ErrUnclassified
 }
 
@@ -857,4 +869,46 @@ func classifyGitHub(host, p string) (Resource, error) {
 	default:
 		return Resource{}, ErrUnclassified
 	}
+}
+
+func classifyToolchain(host, p string) (Resource, error) {
+	var eco string
+	switch host {
+	case "unofficial-builds.nodejs.org":
+		if strings.HasPrefix(p, "/download/release/") {
+			eco = "npm"
+		}
+	case "nodejs.org":
+		if strings.HasPrefix(p, "/dist/") || strings.HasPrefix(p, "/download/") {
+			eco = "npm"
+		}
+	case "repo.yarnpkg.com":
+		if yarnBerryCLIRegex.MatchString(p) {
+			eco = "npm"
+		}
+	case "static.rust-lang.org":
+		if strings.HasPrefix(p, "/dist/") || strings.HasPrefix(p, "/rustup/") || strings.HasPrefix(p, "/cargo-dist/") {
+			eco = "cargo"
+		}
+	case "sh.rustup.rs":
+		if p == "/" {
+			eco = "cargo"
+		}
+	case "services.gradle.org":
+		if strings.HasPrefix(p, "/distributions/") || strings.HasPrefix(p, "/versions/") {
+			eco = "maven"
+		}
+	case "www.python.org", "python.org":
+		if strings.HasPrefix(p, "/ftp/python/") {
+			eco = "pypi"
+		}
+	case "releases.astral.sh":
+		if astralPythonReleaseRegex.MatchString(p) {
+			eco = "pypi"
+		}
+	}
+	if eco == "" {
+		return Resource{}, ErrUnclassified
+	}
+	return Resource{Kind: KindToolchain, Host: host, Ecosystem: eco}, nil
 }
