@@ -63,6 +63,18 @@ var (
 	rawCratesIndexPrefixRegex = regexp.MustCompile(`^/rust-lang/crates\.io-index/[a-f0-9]{40}(?P<rest>/.+)$`)
 )
 
+// RubyGems
+var (
+	rubyGemNameRegex = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	// Prefer a dotted version before a bare integer so names like
+	// utf-8-validator-1.0.0 do not split at the interior number, and require a
+	// letter-leading platform suffix for names like iso-8601-0.1.0.
+	rubyGemFileRegexes = []*regexp.Regexp{
+		regexp.MustCompile(`^(?P<package>[A-Za-z0-9._-]+?)-(?P<version>\d+(?:\.[0-9A-Za-z]+)+)(?:-(?P<platform>[A-Za-z][0-9A-Za-z._-]*))?$`),
+		regexp.MustCompile(`^(?P<package>[A-Za-z0-9._-]+?)-(?P<version>\d+)(?:-(?P<platform>[A-Za-z][0-9A-Za-z._-]*))?$`),
+	}
+)
+
 // git
 var (
 	githubSegRegex = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -169,6 +181,8 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return classifyMaven(host, p, "/m2/")
 	case "plugins-artifacts.gradle.org":
 		return classifyGradlePluginArtifact(host, p)
+	case "rubygems.org", "index.rubygems.org", "api.rubygems.org":
+		return classifyRubyGems(host, p)
 	case "deb.debian.org":
 		return classifyDeb(host, p, "debian", "/debian/", "/debian-security/")
 	case "security.debian.org":
@@ -693,6 +707,77 @@ func mavenResource(host, group, artifact, version, filename string) (Resource, e
 	}
 	res.PURL = fmt.Sprintf("pkg:maven/%s/%s@%s", group, artifact, version)
 	return res, nil
+}
+
+func classifyRubyGems(host, p string) (Resource, error) {
+	// 4.8 is Ruby's Marshal format version, fixed since Ruby 1.8.
+	switch p {
+	case "/", "/versions", "/names", "/specs.4.8.gz", "/latest_specs.4.8.gz", "/prerelease_specs.4.8.gz", "/api/v1/dependencies":
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "rubygems"}, nil
+	}
+	if rest, ok := strings.CutPrefix(p, "/info/"); ok && rubyGemNameRegex.MatchString(rest) {
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "rubygems", Package: rest}, nil
+	}
+	if rest, ok := strings.CutPrefix(p, "/quick/Marshal.4.8/"); ok {
+		stem, ok := strings.CutSuffix(rest, ".gemspec.rz")
+		if !ok {
+			return Resource{}, ErrUnclassified
+		}
+		pkg, ver, _, ok := parseRubyGemFile(stem)
+		if !ok {
+			return Resource{}, ErrUnclassified
+		}
+		return Resource{
+			Kind:      KindMetadata,
+			Host:      host,
+			Ecosystem: "rubygems",
+			Package:   pkg,
+			Version:   ver,
+		}, nil
+	}
+	for _, apiPrefix := range []string{"/api/v1/gems/", "/api/v1/versions/"} {
+		if rest, ok := strings.CutPrefix(p, apiPrefix); ok {
+			pkg, ok := strings.CutSuffix(rest, ".json")
+			if ok && rubyGemNameRegex.MatchString(pkg) && pkg != "." && pkg != ".." {
+				return Resource{Kind: KindMetadata, Host: host, Ecosystem: "rubygems", Package: pkg}, nil
+			}
+			return Resource{}, ErrUnclassified
+		}
+	}
+	for _, dlPrefix := range []string{"/downloads/", "/gems/"} {
+		if rest, ok := strings.CutPrefix(p, dlPrefix); ok {
+			stem, ok := strings.CutSuffix(rest, ".gem")
+			if !ok {
+				return Resource{}, ErrUnclassified
+			}
+			pkg, ver, plat, ok := parseRubyGemFile(stem)
+			if !ok {
+				return Resource{}, ErrUnclassified
+			}
+			purl := fmt.Sprintf("pkg:gem/%s@%s", pkg, ver)
+			if plat != "" && plat != "ruby" {
+				purl += "?platform=" + plat
+			}
+			return Resource{
+				Kind:      KindArtifact,
+				Host:      host,
+				Ecosystem: "rubygems",
+				Package:   pkg,
+				Version:   ver,
+				PURL:      purl,
+			}, nil
+		}
+	}
+	return Resource{}, ErrUnclassified
+}
+
+func parseRubyGemFile(stem string) (pkg, ver, plat string, ok bool) {
+	for _, re := range rubyGemFileRegexes {
+		if m := re.FindStringSubmatch(stem); m != nil {
+			return m[re.SubexpIndex("package")], m[re.SubexpIndex("version")], m[re.SubexpIndex("platform")], true
+		}
+	}
+	return "", "", "", false
 }
 
 func classifyDeb(host, p, distro string, prefixes ...string) (Resource, error) {
