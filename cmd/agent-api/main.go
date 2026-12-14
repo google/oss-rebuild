@@ -137,7 +137,10 @@ func AgentCreateIterationInit(ctx context.Context) (*agentapiservice.AgentCreate
 	}
 	d.PrebuildConfig.Bucket = *prebuildBucket
 	d.PrebuildConfig.Auth = *prebuildAuth
-	d.Host = httpcfg.Host
+	d.HTTPClient, err = httpegress.MakeClient(ctx, httpegress.Config{Host: httpcfg.Host})
+	if err != nil {
+		return nil, errors.Wrap(err, "making egress client")
+	}
 
 	return &d, nil
 }

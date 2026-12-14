@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/google/oss-rebuild/internal/buildcheck"
 	"github.com/google/oss-rebuild/internal/db"
 	"github.com/google/oss-rebuild/internal/httpegress"
+	"github.com/google/oss-rebuild/internal/httpx"
 	"github.com/google/oss-rebuild/internal/verifier"
 	"github.com/google/oss-rebuild/pkg/act/api"
 	"github.com/google/oss-rebuild/pkg/build"
@@ -34,7 +36,7 @@ type AgentCreateIterationDeps struct {
 	BuildServiceAccount string
 	MetadataBucket      string
 	PrebuildConfig      rebuild.PrebuildConfig
-	Host                string
+	HTTPClient          httpx.BasicClient
 }
 
 // Session states that refuse a new iteration.
@@ -84,6 +86,10 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 	if err != nil {
 		return nil, api.AsStatus(codes.InvalidArgument, errors.Wrap(err, "invalid strategy"))
 	}
+	probeClient, err := httpegress.WithoutRedirects(deps.HTTPClient)
+	if err != nil {
+		return nil, api.AsStatus(codes.Internal, errors.Wrap(err, "making probe client"))
+	}
 	obliviousID := uuid.New().String()
 	iterTime := time.Now().UTC()
 	iterationID := iterTime.Format(time.RFC3339Nano)
@@ -115,6 +121,7 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 	toolURLs := map[build.ToolType]string{
 		build.TimewarpTool: "gs://" + deps.PrebuildConfig.Bucket + "/" + deps.PrebuildConfig.Dir + "/timewarp",
 		build.GSUtilTool:   "gs://" + deps.PrebuildConfig.Bucket + "/" + deps.PrebuildConfig.Dir + "/gsutil_writeonly",
+		build.ProxyTool:    "gs://" + deps.PrebuildConfig.Bucket + "/" + deps.PrebuildConfig.Dir + "/proxy",
 	}
 	var authRequired []string
 	if deps.PrebuildConfig.Auth {
@@ -125,9 +132,10 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 		Strategy: strategy,
 	}
 	h, err := deps.Executor.Start(ctx, input, build.Options{
-		BuildID:     obliviousID,
-		UseTimewarp: meta.AllRebuilders[input.Target.Ecosystem].UsesTimewarp(input),
-		Timeout:     buildTimeout(req.BuildTimeoutSeconds),
+		BuildID:         obliviousID,
+		UseTimewarp:     meta.AllRebuilders[input.Target.Ecosystem].UsesTimewarp(input),
+		UseNetworkProxy: true,
+		Timeout:         buildTimeout(req.BuildTimeoutSeconds),
 		Resources: build.Resources{
 			AssetStore:       store,
 			ToolURLs:         toolURLs,
@@ -150,6 +158,7 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 
 	var exactMatch, stabilizedMatch bool
 	var diffSummary string
+	var policyResult *schema.PolicyResult
 	if buildErr == nil && result.Error == nil {
 		hashes := []crypto.Hash{crypto.SHA256}
 		stabilizers, err := stability.StabilizersForTarget(session.Target)
@@ -161,11 +170,7 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 		if !ok {
 			return nil, api.AsStatus(codes.InvalidArgument, errors.New("unsupported ecosystem"))
 		}
-		regclient, err := httpegress.MakeClient(ctx, httpegress.Config{Host: deps.Host})
-		if err != nil {
-			return nil, api.AsStatus(codes.Internal, errors.New("making gateway client"))
-		}
-		mux := meta.NewRegistryMux(regclient)
+		mux := meta.NewRegistryMux(deps.HTTPClient)
 		upstreamURI, err := rebuilder.UpstreamURL(ctx, session.Target, mux)
 		if err != nil {
 			return nil, api.AsStatus(codes.Internal, errors.Wrap(err, "getting upstream url"))
@@ -185,6 +190,14 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 			} else {
 				diffSummary = s
 			}
+		} else {
+			policyResult = buildcheck.Evaluate(ctx, session.Target, strategy, buildcheck.EvaluateDeps{
+				Store:          store,
+				Rebuilder:      rebuilder,
+				Mux:            mux,
+				PrebuildBucket: deps.PrebuildConfig.Bucket,
+				HTTPClient:     probeClient,
+			})
 		}
 	}
 
@@ -214,6 +227,7 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 		}
 	} else {
 		iteration.Status = schema.AgentIterationStatusSuccess
+		iteration.PolicyResult = policyResult
 		iteration.Result = &schema.AgentBuildResult{
 			BuildSuccess: true,
 			ErrorMessage: "",
@@ -223,10 +237,12 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 	if err := deps.Iterations.Update(context.WithoutCancel(ctx), iteration); err != nil {
 		return nil, api.AsStatus(codes.Internal, errors.Wrap(err, "updating iteration with result"))
 	}
+	respIter := iteration
+	respIter.PolicyResult = nil // server-side only, not needed by the agent
 	return &schema.AgentCreateIterationResponse{
 		IterationID: iterationID,
 		ObliviousID: obliviousID,
-		Iteration:   &iteration,
+		Iteration:   &respIter,
 	}, nil
 }
 
