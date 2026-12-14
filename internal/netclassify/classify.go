@@ -53,7 +53,11 @@ var (
 
 // Crates (Rust)
 var (
-	cratesAPIPathRegex = regexp.MustCompile(`^/api/v1/crates/(?P<name>[A-Za-z0-9_-]+)/(?P<version>[A-Za-z0-9._+-]+)(?:/(?P<subpath>download|dependencies))?$`)
+	cratesAPIPathRegex        = regexp.MustCompile(`^/api/v1/crates/(?P<name>[A-Za-z0-9_-]+)(?:/(?P<version>[A-Za-z0-9._+-]+)(?:/(?P<subpath>download|dependencies))?)?$`)
+	staticCratesPathRegex     = regexp.MustCompile(`^/crates/(?P<name>[A-Za-z0-9_-]+)/(?P<file>[A-Za-z0-9._+-]+)\.crate$`)
+	staticCratesDownloadRegex = regexp.MustCompile(`^/crates/(?P<name>[A-Za-z0-9_-]+)/(?P<version>[A-Za-z0-9._+-]+)/download$`)
+	indexCratesPathRegex      = regexp.MustCompile(`^/(?:1/(?P<p1>[A-Za-z0-9_-])|2/(?P<p2>[A-Za-z0-9_-]{2})|3/[A-Za-z0-9_-]/(?P<p3>[A-Za-z0-9_-]{3})|[A-Za-z0-9_-]{2}/[A-Za-z0-9_-]{2}/(?P<p4>[A-Za-z0-9_-]{4,}))$`)
+	rawCratesIndexPrefixRegex = regexp.MustCompile(`^/rust-lang/crates\.io-index/[a-f0-9]{40}(?P<rest>/.+)$`)
 )
 
 // git
@@ -152,6 +156,10 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return classifyNPM(host, p)
 	case "crates.io":
 		return classifyCratesAPI(host, p)
+	case "static.crates.io":
+		return classifyStaticCrates(host, p)
+	case "index.crates.io":
+		return classifyIndexCrates(host, p)
 	case "repo1.maven.org":
 		return classifyMaven(host, p, "/maven2/")
 	case "plugins.gradle.org":
@@ -164,6 +172,17 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return classifyDeb(host, p, "ubuntu", "/ubuntu/")
 	case "github.com":
 		return classifyGitHub(host, p)
+	case "api.github.com":
+		// Match only branch refs because GitHub resolves fork commits by SHA.
+		if p == "/repos/rust-lang/crates.io-index/commits/HEAD" || p == "/repos/rust-lang/crates.io-index/commits/master" {
+			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "cargo"}, nil
+		}
+		return Resource{}, ErrUnclassified
+	case "raw.githubusercontent.com":
+		if m := rawCratesIndexPrefixRegex.FindStringSubmatch(p); m != nil {
+			return classifyIndexCrates(host, m[rawCratesIndexPrefixRegex.SubexpIndex("rest")])
+		}
+		return Resource{}, ErrUnclassified
 	default:
 		if quayCDNHostRegex.MatchString(host) {
 			if m := quayCDNBlobRegex.FindStringSubmatch(p); m != nil {
@@ -528,6 +547,53 @@ func classifyCratesAPI(host, p string) (Resource, error) {
 		}, nil
 	}
 	return Resource{Kind: KindMetadata, Host: host, Ecosystem: "cargo", Package: name, Version: ver}, nil
+}
+
+func classifyStaticCrates(host, p string) (Resource, error) {
+	if m := staticCratesDownloadRegex.FindStringSubmatch(p); m != nil {
+		name := m[staticCratesDownloadRegex.SubexpIndex("name")]
+		ver := m[staticCratesDownloadRegex.SubexpIndex("version")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "cargo",
+			Package:   name,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:cargo/%s@%s", name, ver),
+		}, nil
+	}
+	m := staticCratesPathRegex.FindStringSubmatch(p)
+	if m == nil {
+		return Resource{}, ErrUnclassified
+	}
+	name := m[staticCratesPathRegex.SubexpIndex("name")]
+	file := m[staticCratesPathRegex.SubexpIndex("file")]
+	ver, ok := strings.CutPrefix(file, name+"-")
+	if !ok || ver == "" {
+		return Resource{}, ErrUnclassified
+	}
+	return Resource{
+		Kind:      KindArtifact,
+		Host:      host,
+		Ecosystem: "cargo",
+		Package:   name,
+		Version:   ver,
+		PURL:      fmt.Sprintf("pkg:cargo/%s@%s", name, ver),
+	}, nil
+}
+
+func classifyIndexCrates(host, p string) (Resource, error) {
+	if p == "/config.json" {
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "cargo"}, nil
+	}
+	if m := indexCratesPathRegex.FindStringSubmatch(p); m != nil {
+		for _, k := range []string{"p1", "p2", "p3", "p4"} {
+			if pkg := m[indexCratesPathRegex.SubexpIndex(k)]; pkg != "" {
+				return Resource{Kind: KindMetadata, Host: host, Ecosystem: "cargo", Package: pkg}, nil
+			}
+		}
+	}
+	return Resource{}, ErrUnclassified
 }
 
 func classifyMaven(host, p, prefix string) (Resource, error) {
