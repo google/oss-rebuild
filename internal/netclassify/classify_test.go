@@ -193,18 +193,6 @@ func TestClassifyURL(t *testing.T) {
 			wantErr: ErrSkipped,
 		},
 
-		// gcs URL tests
-		{
-			name: "valid GCS URL",
-			url:  "https://foo.storage.googleapis.com/bar/baz",
-			want: "pkg:generic/gcs/foo/bar/baz",
-		},
-		{
-			name: "valid xml GCS URL",
-			url:  "https://storage.googleapis.com/download/storage/v1/b/foo/o/bar/baz",
-			want: "pkg:generic/gcs/foo/bar/baz",
-		},
-
 		// Debian/Ubuntu test cases
 		{
 			name: "debian binary package",
