@@ -5,6 +5,7 @@ package netclassify
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -13,23 +14,16 @@ import (
 
 // OCI
 var (
-	// ociRegistries contains the URL prefixes of known OCI registries
-	ociRegistries = []*regexp.Regexp{
-		regexp.MustCompile(`^https://registry-1\.docker\.io/`),
-		regexp.MustCompile(`^https://production\.cloudflare\.docker\.com/registry-v2/docker/registry/`),
-	}
 	// Standard OCI API
 	ociManifestRegex = regexp.MustCompile(`/v2/(?P<image>(?:\w+/)?[^/]+)/manifests/(?P<id>[^/]+)$`)
 	ociBlobRegex     = regexp.MustCompile(`/v2/(?P<image>(?:\w+/)?[^/]+)/blobs/(?P<id>[^:]+:[a-f0-9]+)`)
 
-	dockerRegex = regexp.MustCompile(`^https://registry-1\.docker\.io/v2/(?P<image>(?:\w+/)?[^/]+)/manifests/(?P<id>[^/]+)$`)
-	alpineRegex = regexp.MustCompile(`^https://dl-cdn\.alpinelinux\.org/alpine/(?P<tree>[^/]+)/(?P<repo>main|community|testing)/(?<arch>[^/]+)/(?P<package>[^-]+)-(?P<version>[^-]+-r\d+)\.apk$`)
+	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[^/]+)/(?P<repo>main|community|testing)/(?P<arch>[^/]+)/(?P<package>[^-]+)-(?P<version>[^-]+-r\d+)\.apk$`)
 )
 
 // PyPI
 var (
-	pypiAPIRegex  = regexp.MustCompile(`^https://pypi\.org/simple/(?P<package>[^/]+)/$`)
-	pypiFileRegex = regexp.MustCompile(`^https://files\.pythonhosted\.org/packages/\w{2}/\w{2}/\w{60}/(?P<file>[^/]+)$`)
+	pypiFilePathRegex = regexp.MustCompile(`^/packages/\w{2}/\w{2}/\w{60}/(?P<file>[^/]+)$`)
 	// https://peps.python.org/pep-0491/#file-name-convention
 	pythonWheelRegex = regexp.MustCompile(`^(?P<package>[\w\.]+)-(?P<version>[^-]+?)(-(?P<build>[^-]+?))?-(?P<python>[^-]+)-(?P<abi>[^-]+)-(?P<platform>[^-]+)\.whl$`)
 	// https://packaging.python.org/en/latest/discussions/package-formats/
@@ -38,260 +32,416 @@ var (
 
 // NPM
 var (
-	npmAPIRegex                 = regexp.MustCompile(`^https://registry\.(npmjs\.org|yarnpkg\.com)/((@[^/]+/)?[^/]+)/([^/]+)/?$`)
-	npmFileRegex                = regexp.MustCompile(`^https://registry\.(npmjs\.org|yarnpkg\.com)/((@[^/]+/)?[^/]+)/-/([^/]+)\.tgz$`)
 	npmVersionSuffixRegex       = regexp.MustCompile(`-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$`)
 	npmLegacyVersionSuffixRegex = regexp.MustCompile(`-(\d+\.\d+\.\d+)(alpha|beta|dev|pre|rc)(\d*)$`)
 )
 
-// Maven
-var (
-	mavenRegex = regexp.MustCompile(`^https?://(repo1\.maven\.org/maven2|plugins.gradle.org/m2)/(.+)/([^/]+)/([^/]+)/([^/]+)$`)
-)
-
 // Crates (Rust)
 var (
-	cratesAPIRegex  = regexp.MustCompile(`^https?://crates\.io/api/v1/crates/([^/]+)/([^/]+)(?:/\w+)?$`)
-	cratesFileRegex = regexp.MustCompile(`^https?://crates\.io/api/v1/crates/([^/]+)/([^/]+)/download$`)
+	cratesAPIPathRegex = regexp.MustCompile(`^/api/v1/crates/(?P<name>[^/]+)/(?P<version>[^/]+)(?:/(?P<subpath>\w+))?$`)
 )
 
 // git
 var (
-	// gitHosts contains regexp patterns for known Git hosts
-	gitHosts = []*regexp.Regexp{
-		regexp.MustCompile(`^https://github\.com/(?P<repo>[^/]+/[^/]+)`),
-	}
 	// Standard Git API endpoint patterns
-	gitRefsRegex        = regexp.MustCompile(`^/info/refs$`)
-	gitUploadPackRegex  = regexp.MustCompile(`^/git-upload-pack$`)
-	gitReceivePackRegex = regexp.MustCompile(`^/git-receive-pack$`)
-	gitHeadRegex        = regexp.MustCompile(`^/HEAD$`)
-	gitObjectInfoRegex  = regexp.MustCompile(`^/objects/info/(packs|alternates)$`)
-	gitObjectPackRegex  = regexp.MustCompile(`^/objects/pack/pack-(?P<digest>[a-f0-9]{40}|[a-f0-9]{64})\.(?:idx|pack)$`)
-	gitObjectRegex      = regexp.MustCompile(`^/objects/[a-f0-9]{2}/(?P<digeststub>[a-f0-9]{38}|[a-f0-9]{62})$`)
+	gitObjectPackRegex = regexp.MustCompile(`^/objects/pack/pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.(?:idx|pack)$`)
+	gitObjectRegex     = regexp.MustCompile(`^/objects/[a-f0-9]{2}/(?:[a-f0-9]{38}|[a-f0-9]{62})$`)
 )
 
 // Debian/Ubuntu apt
 var (
-	debPoolRegex     = regexp.MustCompile(`^https?://(?:deb\.debian\.org/(?:debian|debian-security)|security\.debian\.org/debian-security|archive\.ubuntu\.com/ubuntu)/pool/(?:updates/)?[^/]+/[^/]+/[^/]+/(?P<filename>[^/]+)$`)
+	debPoolPathRegex = regexp.MustCompile(`^pool/(?:updates/)?[^/]+/[^/]+/[^/]+/(?P<filename>[^/]+)$`)
 	debBinaryRegex   = regexp.MustCompile(`^(?P<package>[^_]+)_(?P<version>[^_]+)_(?P<arch>[^.]+)\.u?deb$`)
 	debSourceRegex   = regexp.MustCompile(`^(?P<package>[^_]+)_(?P<version>[^_]+)\.(?:dsc|orig\.tar\.\w+|debian\.tar\.\w+|diff\.gz|native\.tar\.\w+)$`)
-	debMetadataRegex = regexp.MustCompile(`^https?://(?:deb\.debian\.org|security\.debian\.org|archive\.ubuntu\.com)/.*/(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[^/]*|Translation[^/]*|by-hash/.+)$`)
-)
-
-// misc
-var (
-	dockerAPITokenURL = "https://auth.docker.io/token"
+	debMetadataRegex = regexp.MustCompile(`^(?:.*/)?(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[^/]*|Translation[^/]*|by-hash/.+)$`)
 )
 
 var (
 	ErrSkipped      = errors.New("URL skipped")
 	ErrUnclassified = errors.New("no known classifier")
-	ErrBadPySource  = errors.New("bad python source format")
-	ErrBadPyWheel   = errors.New("bad python wheel format")
 )
 
+// Kind categorizes a recognized network resource.
+type Kind string
+
+const (
+	KindArtifact Kind = "artifact"
+	KindMetadata Kind = "metadata"
+	KindAuth     Kind = "auth"
+	KindGit      Kind = "git"
+)
+
+// Resource describes a request recognized by ClassifyRequest.
+type Resource struct {
+	Kind      Kind
+	Host      string
+	Ecosystem string
+	Package   string
+	Version   string
+	Repo      string // "owner/repo" for git endpoints (KindGit and KindMetadata)
+	PURL      string
+}
+
+// ClassifyRequest classifies an HTTP request from its scheme, port-free
+// lowercase host, and escaped wire path using an exact host switch. Both
+// "http" and "https" are accepted, so callers enforcing transport policy
+// must check scheme themselves.
+//
+// It returns ErrUnclassified for unsupported schemes, unknown hosts, or
+// unrecognized endpoints.
+func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
+	if scheme != "http" && scheme != "https" {
+		return Resource{}, ErrUnclassified
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		return Resource{}, ErrUnclassified
+	}
+	p := rawPath
+	switch host {
+	case "registry-1.docker.io":
+		return classifyOCI(host, p, "")
+	case "production.cloudflare.docker.com":
+		return classifyOCI(host, p, "/registry-v2/docker/registry")
+	case "auth.docker.io":
+		if p == "/token" {
+			return Resource{Kind: KindAuth, Host: host, Ecosystem: "docker"}, nil
+		}
+		return Resource{}, ErrUnclassified
+	case "dl-cdn.alpinelinux.org":
+		return classifyAlpine(host, p)
+	case "pypi.org":
+		return classifyPyPIAPI(host, p)
+	case "files.pythonhosted.org":
+		return classifyPyPIFiles(host, p)
+	case "registry.npmjs.org", "registry.yarnpkg.com":
+		return classifyNPM(host, p)
+	case "crates.io":
+		return classifyCratesAPI(host, p)
+	case "repo1.maven.org":
+		return classifyMaven(host, p, "/maven2/")
+	case "plugins.gradle.org":
+		return classifyMaven(host, p, "/m2/")
+	case "deb.debian.org":
+		return classifyDeb(host, p, "debian", "/debian/", "/debian-security/")
+	case "security.debian.org":
+		return classifyDeb(host, p, "debian", "/debian-security/")
+	case "archive.ubuntu.com":
+		return classifyDeb(host, p, "ubuntu", "/ubuntu/")
+	case "github.com":
+		return classifyGitHub(host, p)
+	default:
+		return Resource{}, ErrUnclassified
+	}
+}
+
+// ClassifyURL parses rawURL and returns the package URL for downloadable
+// dependencies, ErrSkipped for recognized metadata and auth endpoints, and the
+// underlying ClassifyRequest error otherwise. Query strings are ignored.
 func ClassifyURL(rawURL string) (string, error) {
-	if pat := matchOCIRegistry(rawURL); pat != nil {
-		return classifyOCIRegistryURL(rawURL, pat)
-	} else if pat := matchGitHost(rawURL); pat != nil {
-		return classifyGitURL(rawURL, pat)
-	} else if alpineRegex.MatchString(rawURL) {
-		return classifyAlpineURL(rawURL)
-	} else if pypiFileRegex.MatchString(rawURL) {
-		return classifyPyPIURL(rawURL)
-	} else if pypiAPIRegex.MatchString(rawURL) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", ErrUnclassified
+	}
+	res, err := ClassifyRequest(u.Scheme, u.Host, u.EscapedPath())
+	if err != nil {
+		return "", err
+	}
+	switch res.Kind {
+	case KindArtifact, KindGit:
+		if res.PURL != "" {
+			return res.PURL, nil
+		}
 		return "", ErrSkipped
-	} else if npmFileRegex.MatchString(rawURL) {
-		return classifyNPMURL(rawURL)
-	} else if npmAPIRegex.MatchString(rawURL) {
+	case KindMetadata, KindAuth:
 		return "", ErrSkipped
-	} else if cratesFileRegex.MatchString(rawURL) {
-		return classifyCratesURL(rawURL)
-	} else if cratesAPIRegex.MatchString(rawURL) {
-		return "", ErrSkipped
-	} else if mavenRegex.MatchString(rawURL) {
-		return classifyMavenURL(rawURL)
-	} else if debMetadataRegex.MatchString(rawURL) {
-		return "", ErrSkipped
-	} else if debPoolRegex.MatchString(rawURL) {
-		return classifyDebURL(rawURL)
-	} else if rawURL == dockerAPITokenURL {
-		return "", ErrSkipped
-	} else {
+	default:
 		return "", ErrUnclassified
 	}
 }
 
-func matchOCIRegistry(url string) *regexp.Regexp {
-	for _, regPattern := range ociRegistries {
-		if regPattern.MatchString(url) {
-			return regPattern
+func classifyOCI(host, p, prefix string) (Resource, error) {
+	if prefix != "" {
+		var ok bool
+		if p, ok = strings.CutPrefix(p, prefix); !ok {
+			return Resource{}, ErrUnclassified
 		}
 	}
-	return nil
+	if m := ociManifestRegex.FindStringSubmatch(p); m != nil {
+		image, id := m[ociManifestRegex.SubexpIndex("image")], m[ociManifestRegex.SubexpIndex("id")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "docker",
+			Package:   image,
+			Version:   id,
+			PURL:      fmt.Sprintf("pkg:docker/%s@%s", image, id),
+		}, nil
+	}
+	if m := ociBlobRegex.FindStringSubmatch(p); m != nil {
+		image, id := m[ociBlobRegex.SubexpIndex("image")], m[ociBlobRegex.SubexpIndex("id")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "docker-blob",
+			Package:   image,
+			Version:   id,
+			PURL:      fmt.Sprintf("pkg:docker-blob/%s@%s", image, id),
+		}, nil
+	}
+	return Resource{}, ErrUnclassified
 }
 
-func classifyOCIRegistryURL(rawURL string, registry *regexp.Regexp) (string, error) {
-	loc := registry.FindStringIndex(rawURL)
-	if loc == nil {
-		return "", errors.New("invalid registry pattern")
+func classifyAlpine(host, p string) (Resource, error) {
+	if m := alpinePkgPathRegex.FindStringSubmatch(p); m != nil {
+		pkg := m[alpinePkgPathRegex.SubexpIndex("package")]
+		ver := m[alpinePkgPathRegex.SubexpIndex("version")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "alpine",
+			Package:   pkg,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:alpine/%s@%s", pkg, ver),
+		}, nil
 	}
-	part := rawURL[loc[1]-1:]
-	switch {
-	case ociManifestRegex.MatchString(part):
-		matches := ociManifestRegex.FindStringSubmatch(part)
-		image, tag := matches[1], matches[2]
-		return fmt.Sprintf("pkg:docker/%s@%s", image, tag), nil
-	case ociBlobRegex.MatchString(part):
-		matches := ociBlobRegex.FindStringSubmatch(part)
-		image, digest := matches[1], matches[2]
-		return fmt.Sprintf("pkg:docker-blob/%s@%s", image, digest), nil
-	default:
-		return "", ErrSkipped
-	}
+	return Resource{}, ErrUnclassified
 }
 
-func matchGitHost(url string) *regexp.Regexp {
-	for _, hostPattern := range gitHosts {
-		if hostPattern.MatchString(url) {
-			return hostPattern
+func classifyPyPIAPI(host, p string) (Resource, error) {
+	if rest, ok := strings.CutPrefix(p, "/simple/"); ok {
+		if pkg, ok := strings.CutSuffix(rest, "/"); ok && pkg != "" && !strings.Contains(pkg, "/") {
+			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: pkg}, nil
 		}
 	}
-	return nil
+	return Resource{}, ErrUnclassified
 }
 
-func classifyGitURL(rawURL string, host *regexp.Regexp) (string, error) {
-	loc := host.FindStringIndex(rawURL)
-	if loc == nil {
-		return "", errors.New("invalid git host pattern")
+func classifyPyPIFiles(host, p string) (Resource, error) {
+	m := pypiFilePathRegex.FindStringSubmatch(p)
+	if m == nil {
+		return Resource{}, ErrUnclassified
 	}
-	part := rawURL[loc[1]:]
+	fname := m[pypiFilePathRegex.SubexpIndex("file")]
+	if stem, ok := strings.CutSuffix(fname, ".metadata"); ok {
+		pkg, ver, err := parsePyPIFile(stem)
+		if err != nil {
+			return Resource{}, err
+		}
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: pkg, Version: ver}, nil
+	}
+	pkg, ver, err := parsePyPIFile(fname)
+	if err != nil {
+		return Resource{}, err
+	}
+	// NOTE: Case and hyphens may differ from PyPI.
+	// TODO: Add file name to pURL.
+	return Resource{
+		Kind:      KindArtifact,
+		Host:      host,
+		Ecosystem: "pypi",
+		Package:   pkg,
+		Version:   ver,
+		PURL:      fmt.Sprintf("pkg:pypi/%s@%s", pkg, ver),
+	}, nil
+}
+
+func parsePyPIFile(fname string) (string, string, error) {
 	switch {
-	case gitRefsRegex.MatchString(part):
-		return "", ErrSkipped
-	case gitReceivePackRegex.MatchString(part):
-		return "", ErrSkipped
-	case gitHeadRegex.MatchString(part):
-		return "", ErrSkipped
-	case gitObjectInfoRegex.MatchString(part):
-		return "", ErrSkipped
-	case gitUploadPackRegex.MatchString(part):
-		fallthrough
-	case gitObjectRegex.MatchString(part):
-		fallthrough
-	case gitObjectPackRegex.MatchString(part):
-		matches := host.FindStringSubmatch(rawURL)
-		repo := matches[host.SubexpIndex("repo")]
-		// TODO: Change from github when other supported hosts.
-		return fmt.Sprintf("pkg:github/%s", repo), nil
-	default:
-		return "", ErrSkipped
-	}
-}
-
-func classifyAlpineURL(rawURL string) (string, error) {
-	matches := alpineRegex.FindStringSubmatch(rawURL)
-	if matches == nil {
-		return "", fmt.Errorf("invalid Alpine URL format")
-	}
-	return fmt.Sprintf("pkg:alpine/%s@%s", matches[alpineRegex.SubexpIndex("package")], matches[alpineRegex.SubexpIndex("version")]), nil
-}
-
-func classifyPyPIURL(rawURL string) (string, error) {
-	matches := pypiFileRegex.FindStringSubmatch(rawURL)
-	if matches == nil {
-		return "", fmt.Errorf("invalid PyPI URL format")
-	}
-	return classifyPyPIFile(matches[pypiFileRegex.SubexpIndex("file")])
-}
-
-func classifyPyPIFile(fname string) (string, error) {
-	switch {
-	case strings.HasSuffix(fname, ".metadata"):
-		return "", ErrSkipped
 	case strings.HasSuffix(fname, ".egg"):
-		return "", ErrUnclassified // TODO: Revisit support if this is observed to be sufficiently common.
+		return "", "", ErrUnclassified // TODO: Revisit support if this is observed to be sufficiently common.
 	case strings.HasSuffix(fname, ".whl"):
-		matches := pythonWheelRegex.FindStringSubmatch(fname)
-		if matches == nil {
-			return "", ErrBadPyWheel
+		m := pythonWheelRegex.FindStringSubmatch(fname)
+		if m == nil {
+			return "", "", ErrUnclassified
 		}
-		// NOTE: Case and hyphens may differ from PyPI.
-		// TODO: Add file name to pURL.
-		return fmt.Sprintf("pkg:pypi/%s@%s", matches[pythonWheelRegex.SubexpIndex("package")], matches[pythonWheelRegex.SubexpIndex("version")]), nil
+		return m[pythonWheelRegex.SubexpIndex("package")], m[pythonWheelRegex.SubexpIndex("version")], nil
 	default:
-		matches := pythonSourceRegex.FindStringSubmatch(fname)
-		if matches == nil {
-			return "", ErrBadPySource
+		m := pythonSourceRegex.FindStringSubmatch(fname)
+		if m == nil {
+			return "", "", ErrUnclassified
 		}
-		// NOTE: Case and hyphens may differ from PyPI.
-		// TODO: Add file name to pURL.
-		return fmt.Sprintf("pkg:pypi/%s@%s", matches[pythonSourceRegex.SubexpIndex("package")], matches[pythonSourceRegex.SubexpIndex("version")]), nil
+		return m[pythonSourceRegex.SubexpIndex("package")], m[pythonSourceRegex.SubexpIndex("version")], nil
 	}
 }
 
-func classifyNPMURL(rawURL string) (string, error) {
-	matches := npmFileRegex.FindStringSubmatch(rawURL)
-	if len(matches) < 5 {
-		return "", errors.New("invalid NPM download URL format")
+func classifyNPM(host, p string) (Resource, error) {
+	trimmed := strings.TrimPrefix(p, "/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	if trimmed == "" {
+		return Resource{}, ErrUnclassified
 	}
-	packagePath := matches[2]
-	tarball := matches[4]
-	if matches := npmVersionSuffixRegex.FindStringSubmatch(tarball); len(matches) >= 2 {
-		return fmt.Sprintf("pkg:npm/%s@%s", packagePath, matches[1]), nil
+	segs := strings.Split(trimmed, "/")
+	var pkg string
+	var rest []string
+	if scope, ok := strings.CutPrefix(segs[0], "@"); ok {
+		if len(segs) < 2 || scope == "" || segs[1] == "" {
+			return Resource{}, ErrUnclassified
+		}
+		pkg = segs[0] + "/" + segs[1]
+		rest = segs[2:]
+	} else {
+		if segs[0] == "" {
+			return Resource{}, ErrUnclassified
+		}
+		pkg = segs[0]
+		rest = segs[1:]
 	}
-	if matches := npmLegacyVersionSuffixRegex.FindStringSubmatch(tarball); len(matches) >= 4 {
-		return fmt.Sprintf("pkg:npm/%s@%s-%s%s", packagePath, matches[1], matches[2], matches[3]), nil
+	switch len(rest) {
+	case 1:
+		if rest[0] == "" {
+			return Resource{}, ErrUnclassified
+		}
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "npm", Package: pkg, Version: rest[0]}, nil
+	case 2:
+		tarball, ok := strings.CutSuffix(rest[1], ".tgz")
+		if rest[0] != "-" || !ok {
+			return Resource{}, ErrUnclassified
+		}
+		var ver string
+		if m := npmVersionSuffixRegex.FindStringSubmatch(tarball); len(m) >= 2 {
+			ver = m[1]
+		} else if m := npmLegacyVersionSuffixRegex.FindStringSubmatch(tarball); len(m) >= 4 {
+			ver = fmt.Sprintf("%s-%s%s", m[1], m[2], m[3])
+		} else {
+			return Resource{}, ErrUnclassified
+		}
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "npm",
+			Package:   pkg,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:npm/%s@%s", pkg, ver),
+		}, nil
+	default:
+		return Resource{}, ErrUnclassified
 	}
-	return "", errors.New("invalid NPM download URL format")
 }
 
-func classifyCratesURL(rawURL string) (string, error) {
-	matches := cratesFileRegex.FindStringSubmatch(rawURL)
-	if len(matches) < 3 {
-		return "", errors.New("invalid Cargo URL format")
+func classifyCratesAPI(host, p string) (Resource, error) {
+	m := cratesAPIPathRegex.FindStringSubmatch(p)
+	if m == nil {
+		return Resource{}, ErrUnclassified
 	}
-	name := matches[1]
-	version := matches[2]
-	return fmt.Sprintf("pkg:cargo/%s@%s", name, version), nil
+	name := m[cratesAPIPathRegex.SubexpIndex("name")]
+	ver := m[cratesAPIPathRegex.SubexpIndex("version")]
+	sub := m[cratesAPIPathRegex.SubexpIndex("subpath")]
+	if ver != "" && sub == "download" {
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "cargo",
+			Package:   name,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:cargo/%s@%s", name, ver),
+		}, nil
+	}
+	return Resource{Kind: KindMetadata, Host: host, Ecosystem: "cargo", Package: name, Version: ver}, nil
 }
 
-func classifyMavenURL(rawURL string) (string, error) {
-	matches := mavenRegex.FindStringSubmatch(rawURL)
-	if len(matches) < 6 {
-		return "", errors.New("invalid Maven URL format")
+func classifyMaven(host, p, prefix string) (Resource, error) {
+	rest, ok := strings.CutPrefix(p, prefix)
+	if !ok || rest == "" {
+		return Resource{}, ErrUnclassified
 	}
-	pathSegments := strings.Split(matches[2], "/")
-	if len(pathSegments) < 2 {
-		return "", errors.New("invalid Maven path format")
+	segs := strings.Split(rest, "/")
+	for _, s := range segs {
+		if s == "" {
+			return Resource{}, ErrUnclassified
+		}
 	}
-	name := matches[3]
-	version := matches[4]
-	namespace := strings.Join(pathSegments, ".")
-	return fmt.Sprintf("pkg:maven/%s/%s@%s", namespace, name, version), nil
+	// Require at least two group segments plus artifact, version, and filename.
+	if len(segs) < 5 {
+		return Resource{}, ErrUnclassified
+	}
+	group := strings.Join(segs[:len(segs)-3], ".")
+	artifact := segs[len(segs)-3]
+	version := segs[len(segs)-2]
+	return Resource{
+		Kind:      KindArtifact,
+		Host:      host,
+		Ecosystem: "maven",
+		Package:   group + ":" + artifact,
+		Version:   version,
+		PURL:      fmt.Sprintf("pkg:maven/%s/%s@%s", group, artifact, version),
+	}, nil
 }
 
-func classifyDebURL(rawURL string) (string, error) {
-	matches := debPoolRegex.FindStringSubmatch(rawURL)
-	if matches == nil {
-		return "", fmt.Errorf("invalid Debian pool URL format")
+func classifyDeb(host, p, distro string, prefixes ...string) (Resource, error) {
+	var rest string
+	matched := false
+	for _, prefix := range prefixes {
+		if r, ok := strings.CutPrefix(p, prefix); ok {
+			rest = r
+			matched = true
+			break
+		}
 	}
-	filename := matches[debPoolRegex.SubexpIndex("filename")]
-
-	// Determine distro from URL host.
-	distro := "debian"
-	if strings.Contains(rawURL, "archive.ubuntu.com") {
-		distro = "ubuntu"
+	if !matched {
+		return Resource{}, ErrUnclassified
 	}
-
+	if debMetadataRegex.MatchString(rest) {
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "deb"}, nil
+	}
+	m := debPoolPathRegex.FindStringSubmatch(rest)
+	if m == nil {
+		return Resource{}, ErrUnclassified
+	}
+	filename := m[debPoolPathRegex.SubexpIndex("filename")]
 	// Try binary .deb first, then source file patterns.
-	if m := debBinaryRegex.FindStringSubmatch(filename); m != nil {
-		return fmt.Sprintf("pkg:deb/%s/%s@%s", distro, m[debBinaryRegex.SubexpIndex("package")], m[debBinaryRegex.SubexpIndex("version")]), nil
+	if bm := debBinaryRegex.FindStringSubmatch(filename); bm != nil {
+		pkg := bm[debBinaryRegex.SubexpIndex("package")]
+		ver := bm[debBinaryRegex.SubexpIndex("version")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "deb",
+			Package:   pkg,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:deb/%s/%s@%s", distro, pkg, ver),
+		}, nil
 	}
-	if m := debSourceRegex.FindStringSubmatch(filename); m != nil {
-		return fmt.Sprintf("pkg:deb/%s/%s@%s", distro, m[debSourceRegex.SubexpIndex("package")], m[debSourceRegex.SubexpIndex("version")]), nil
+	if sm := debSourceRegex.FindStringSubmatch(filename); sm != nil {
+		pkg := sm[debSourceRegex.SubexpIndex("package")]
+		ver := sm[debSourceRegex.SubexpIndex("version")]
+		return Resource{
+			Kind:      KindArtifact,
+			Host:      host,
+			Ecosystem: "deb",
+			Package:   pkg,
+			Version:   ver,
+			PURL:      fmt.Sprintf("pkg:deb/%s/%s@%s", distro, pkg, ver),
+		}, nil
 	}
+	return Resource{}, ErrUnclassified
+}
 
-	return "", ErrUnclassified
+func classifyGitHub(host, p string) (Resource, error) {
+	trimmed := strings.TrimPrefix(p, "/")
+	segs := strings.SplitN(trimmed, "/", 3)
+	if len(segs) < 3 {
+		return Resource{}, ErrUnclassified
+	}
+	owner := segs[0]
+	repoName := strings.TrimSuffix(segs[1], ".git")
+	if owner == "" || repoName == "" {
+		return Resource{}, ErrUnclassified
+	}
+	repo := owner + "/" + repoName
+	part := "/" + segs[2]
+	switch {
+	case part == "/info/refs", part == "/HEAD", part == "/objects/info/packs", part == "/objects/info/alternates":
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "github", Repo: repo}, nil
+	case part == "/git-upload-pack", gitObjectRegex.MatchString(part), gitObjectPackRegex.MatchString(part):
+		// TODO: Change from github when other supported hosts.
+		return Resource{
+			Kind:      KindGit,
+			Host:      host,
+			Ecosystem: "github",
+			Repo:      repo,
+			PURL:      fmt.Sprintf("pkg:github/%s", repo),
+		}, nil
+	default:
+		return Resource{}, ErrUnclassified
+	}
 }
