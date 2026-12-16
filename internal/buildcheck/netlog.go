@@ -8,6 +8,7 @@ package buildcheck
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -92,8 +93,8 @@ type NetlogOptions struct {
 // the empty string if the request passes.
 type httpValidator func(req netlog.HTTPRequestLog, res netclassify.Resource) string
 
-// VerifyNetlog evaluates every HTTP request logged during a proxied rebuild
-// against the automated approval policy.
+// VerifyNetlog evaluates every HTTP and DNS request logged during a proxied
+// rebuild against the automated approval policy.
 func VerifyNetlog(t rebuild.Target, loc rebuild.Location, act netlog.NetworkActivityLog, opts NetlogOptions) Verdict {
 	if len(act.HTTPRequests) == 0 {
 		return Verdict{Approved: false, Reasons: []string{"empty_netlog"}}
@@ -105,15 +106,18 @@ func VerifyNetlog(t rebuild.Target, loc rebuild.Location, act netlog.NetworkActi
 	}
 	validators := httpValidators(t, wantGitHubRepo)
 	var diags diagnostics
+	httpHosts := map[string]bool{}
 	sawSourceGit := false
 	for _, req := range act.HTTPRequests {
 		if wantHost != "" && wantHost != "github.com" {
 			if matched, isFetch := matchCanonicalGit(req.Scheme, req.Method, req.Host, req.Path, wantHost, wantPath); matched {
 				sawSourceGit = sawSourceGit || isFetch
+				httpHosts[wantHost] = true
 				continue
 			}
 		}
 		if matchPrebuildGCS(req.Scheme, req.Method, req.Host, req.Path, opts.PrebuildBucket) {
+			httpHosts[req.Host] = true
 			continue
 		}
 		res, err := netclassify.ClassifyRequest(req.Scheme, req.Host, req.Path)
@@ -133,10 +137,12 @@ func VerifyNetlog(t rebuild.Target, loc rebuild.Location, act netlog.NetworkActi
 			(req.Method == http.MethodPost || !strings.HasSuffix(req.Path, "/git-upload-pack")) {
 			sawSourceGit = true
 		}
+		httpHosts[res.Host] = true
 	}
 	if !sawSourceGit {
 		diags.add("missing_source_git_fetch")
 	}
+	verifyDNS(t, act.DNSRequests, httpHosts, &diags)
 	return Verdict{
 		Approved: len(diags.reasons) == 0,
 		Reasons:  diags.reasons,
@@ -306,6 +312,42 @@ func denySelfPackage(t rebuild.Target, targetEco string) httpValidator {
 			return "self_package_metadata:" + res.Host + req.Path
 		}
 		return ""
+	}
+}
+
+func verifyDNS(t rebuild.Target, queries []netlog.DNSRequestLog, httpHosts map[string]bool, diags *diagnostics) {
+	if len(queries) == 0 {
+		return
+	}
+	allowedHosts := maps.Clone(httpHosts)
+	allowedSRV := map[string]bool{}
+	if httpHosts["deb.debian.org"] {
+		allowedSRV["_http._tcp.deb.debian.org"] = true
+		allowedHosts["debian.map.fastlydns.net"] = true
+	}
+	switch t.Ecosystem {
+	case rebuild.NPM:
+		allowedHosts["registry.npmjs.org"] = true
+	case rebuild.RubyGems:
+		allowedSRV["_rubygems._tcp.rubygems.org"] = true
+	}
+	for _, dq := range queries {
+		name := strings.TrimSuffix(strings.ToLower(dq.Name), ".")
+		switch {
+		case name == "", name == "localhost", strings.HasSuffix(name, ".localhost"):
+			continue
+		// ProxyDNS refuses .arpa queries locally with NXDOMAIN without forwarding upstream.
+		case dq.Type == "PTR" && (strings.HasSuffix(name, ".in-addr.arpa") || strings.HasSuffix(name, ".ip6.arpa")):
+			continue
+		case dq.Type == "SRV" && allowedSRV[name]:
+			continue
+		}
+		if dq.Type != "A" && dq.Type != "AAAA" {
+			diags.add(fmt.Sprintf("dns_qtype:%s:%s", dq.Type, name))
+		}
+		if !allowedHosts[name] {
+			diags.add("dns_unseen_host:" + name)
+		}
 	}
 }
 
