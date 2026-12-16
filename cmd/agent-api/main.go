@@ -259,13 +259,9 @@ func ScratchExecGetInit(ctx context.Context) (*agentapiservice.ScratchExecGetDep
 }
 
 func ScratchExecKillInit(ctx context.Context) (*agentapiservice.ScratchExecKillDeps, error) {
-	fs, err := firestore.NewClient(ctx, *project)
-	if err != nil {
-		return nil, errors.Wrap(err, "firestore client")
-	}
 	return &agentapiservice.ScratchExecKillDeps{
-		Scratches: db.NewFirestoreScratch(fs),
-		Execs:     db.NewFirestoreScratchExecs(fs),
+		Scratches: db.NewFirestoreScratch(firestoreClient),
+		Execs:     db.NewFirestoreScratchExecs(firestoreClient),
 		Dialer:    scratchHostDialer(ctx, *scratchHostPort),
 	}, nil
 }
