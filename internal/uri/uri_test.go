@@ -214,3 +214,15 @@ func TestFindCommonRepos(t *testing.T) {
 		})
 	}
 }
+
+func TestCommonRepoHosts(t *testing.T) {
+	if len(CommonRepoHosts) != len(commonRepos) {
+		t.Fatalf("len(CommonRepoHosts) = %d, want %d", len(CommonRepoHosts), len(commonRepos))
+	}
+	for _, host := range CommonRepoHosts {
+		want := host + "/owner/repo"
+		if got := FindCommonRepo(want); got != want {
+			t.Errorf("FindCommonRepo(%q) = %q, want %q", want, got, want)
+		}
+	}
+}

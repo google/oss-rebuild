@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -219,5 +220,241 @@ func TestEvaluate(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type funcHTTPClient func(*http.Request) (*http.Response, error)
+
+func (f funcHTTPClient) Do(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestEvaluateRenamedRepoRedirects(t *testing.T) {
+	target := rebuild.Target{Ecosystem: rebuild.CratesIO, Package: "borsh", Version: "0.10.3", Artifact: "borsh-0.10.3.crate"}
+	writeNetlog := func(t *testing.T, target rebuild.Target, host, repoPath string) rebuild.LocatableAssetStore {
+		t.Helper()
+		return writeTestNetlog(t, target, netlog.NetworkActivityLog{
+			HTTPRequests: []netlog.HTTPRequestLog{
+				{Method: http.MethodGet, Scheme: "https", Host: host, Path: "/" + repoPath + "/info/refs"},
+				{Method: http.MethodPost, Scheme: "https", Host: host, Path: "/" + repoPath + "/git-upload-pack"},
+			},
+		})
+	}
+	type hop struct {
+		status   int
+		location string
+		finalURL string
+	}
+	for _, tc := range []struct {
+		name        string
+		inferRepo   string
+		stratHost   string
+		stratPath   string
+		hops        map[string]hop
+		wantStatus  schema.PolicyStatus
+		wantReasons []string
+		wantCalls   int
+	}{
+		{
+			name:      "SingleHop301Approved",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusMovedPermanently, location: "https://github.com/near/borsh-rs"},
+			},
+			wantStatus: schema.PolicyStatusApproved,
+			wantCalls:  1,
+		},
+		{
+			name:      "Relative308Approved",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusPermanentRedirect, location: "/near/borsh-rs.git"},
+			},
+			wantStatus: schema.PolicyStatusApproved,
+			wantCalls:  1,
+		},
+		{
+			name:      "ChainedSameHostRenameApproved",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusMovedPermanently, location: "https://github.com/near/borsh"},
+				"https://github.com/near/borsh":         {status: http.StatusMovedPermanently, location: "https://github.com/near/borsh-rs"},
+			},
+			wantStatus: schema.PolicyStatusApproved,
+			wantCalls:  2,
+		},
+		{
+			name:      "AutoFollowed200Rejected",
+			inferRepo: "https://github.com/rust-lang-nursery/rust-clippy",
+			stratHost: "github.com",
+			stratPath: "rust-lang/rust-clippy",
+			hops: map[string]hop{
+				"https://github.com/rust-lang-nursery/rust-clippy": {status: http.StatusOK, finalURL: "https://github.com/rust-lang/rust-clippy"},
+			},
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://github.com/rust-lang/rust-clippy!=https://github.com/rust-lang-nursery/rust-clippy"},
+			wantCalls:   1,
+		},
+		{
+			name:      "TemporaryRedirectRejected",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusFound, location: "https://github.com/near/borsh-rs"},
+			},
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://github.com/near/borsh-rs!=https://github.com/nearprotocol/borsh"},
+			wantCalls:   1,
+		},
+		{
+			name:      "CrossHostRedirectRejected",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusMovedPermanently, location: "https://evil.example.com/near/borsh-rs"},
+			},
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://github.com/near/borsh-rs!=https://github.com/nearprotocol/borsh"},
+			wantCalls:   1,
+		},
+		{
+			name:      "InvalidRedirectTargetRejected",
+			inferRepo: "https://github.com/nearprotocol/borsh",
+			stratHost: "github.com",
+			stratPath: "near/borsh-rs",
+			hops: map[string]hop{
+				"https://github.com/nearprotocol/borsh": {status: http.StatusMovedPermanently, location: "https://github.com/near/borsh-rs/tree/main"},
+			},
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://github.com/near/borsh-rs!=https://github.com/nearprotocol/borsh"},
+			wantCalls:   1,
+		},
+		{
+			name:      "HopLimitExceededHeld",
+			inferRepo: "https://github.com/near/r0",
+			stratHost: "github.com",
+			stratPath: "near/r6",
+			hops: map[string]hop{
+				"https://github.com/near/r0": {status: http.StatusMovedPermanently, location: "https://github.com/near/r1"},
+				"https://github.com/near/r1": {status: http.StatusMovedPermanently, location: "https://github.com/near/r2"},
+				"https://github.com/near/r2": {status: http.StatusMovedPermanently, location: "https://github.com/near/r3"},
+				"https://github.com/near/r3": {status: http.StatusMovedPermanently, location: "https://github.com/near/r4"},
+				"https://github.com/near/r4": {status: http.StatusMovedPermanently, location: "https://github.com/near/r5"},
+				"https://github.com/near/r5": {status: http.StatusMovedPermanently, location: "https://github.com/near/r6"},
+			},
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://github.com/near/r6!=https://github.com/near/r0"},
+			wantCalls:   maxRepoRedirectHops,
+		},
+		{
+			name:        "CrossHostStrategyNotProbed",
+			inferRepo:   "https://github.com/nearprotocol/borsh",
+			stratHost:   "gitlab.com",
+			stratPath:   "near/borsh",
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://gitlab.com/near/borsh!=https://github.com/nearprotocol/borsh"},
+			wantCalls:   0,
+		},
+		{
+			name:        "UnknownGitHostNotProbed",
+			inferRepo:   "https://git.internal.example/old/borsh",
+			stratHost:   "git.internal.example",
+			stratPath:   "new/borsh",
+			wantStatus:  schema.PolicyStatusHeld,
+			wantReasons: []string{"repo_mismatch:https://git.internal.example/new/borsh!=https://git.internal.example/old/borsh"},
+			wantCalls:   0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			client := funcHTTPClient(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodHead {
+					t.Errorf("unexpected method %s", req.Method)
+				}
+				h, ok := tc.hops[req.URL.String()]
+				if !ok {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+				respReq := req
+				if h.finalURL != "" {
+					u, err := url.Parse(h.finalURL)
+					if err != nil {
+						t.Fatal(err)
+					}
+					respReq = req.Clone(req.Context())
+					respReq.URL = u
+				}
+				hdr := http.Header{}
+				if h.location != "" {
+					hdr.Set("Location", h.location)
+				}
+				return &http.Response{
+					StatusCode: h.status,
+					Header:     hdr,
+					Request:    respReq,
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			})
+			strat := &rebuild.ManualStrategy{
+				Location: rebuild.Location{Repo: "https://" + tc.stratHost + "/" + tc.stratPath, Ref: testCommit},
+				Build:    "cargo package",
+			}
+			got := Evaluate(context.Background(), target, strat, EvaluateDeps{
+				Store:          writeNetlog(t, target, tc.stratHost, tc.stratPath),
+				Rebuilder:      stubRebuilder{repo: tc.inferRepo},
+				PrebuildBucket: "bootstrap",
+				HTTPClient:     client,
+			})
+			if got.Status != tc.wantStatus {
+				t.Errorf("Status = %s, want %s (reasons=%v)", got.Status, tc.wantStatus, got.Reasons)
+			}
+			if diff := cmp.Diff(tc.wantReasons, got.Reasons); diff != "" {
+				t.Errorf("Reasons mismatch (-want +got):\n%s", diff)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("probe calls = %d, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestValidateSameHostRepoURL(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		raw  string
+		want string
+	}{
+		{"github.com", "https://GitHub.com:443/Near/Borsh.git/", "https://github.com/near/borsh"},
+		{"gitlab.com", "https://gitlab.com/group/sub/repo", "https://gitlab.com/group/sub/repo"},
+		{"gitlab.com", "https://gitlab.com/group/repo/-/tree/main", ""},
+		{"gitlab.com", "https://gitlab.com/group/repo/issues", ""},
+		{"github.com", "https://github.com/login", ""},
+		{"github.com", "https://github.com/login/repo?return_to=x", ""},
+		{"github.com", "https://github.com/org/repo?", ""},
+		{"github.com", "https://github.com/org/repo#frag", ""},
+		{"github.com", "https://github.com/sponsors/user", ""},
+		{"github.com", "https://github.com/org/repo%23extra", ""},
+		{"github.com", "https://github.com/org/.git", ""},
+		{"github.com", "https://github.com/org/..git", ""},
+		{"github.com", "https://github.com:/org/repo", ""},
+		{"github.com", "http://github.com/org/repo", ""},
+		{"github.com", "https://user@github.com/org/repo", ""},
+		{"github.com", "https://gitlab.com/org/repo", ""},
+		{"git.example.com", "https://git.example.com/org/repo", ""},
+	} {
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tc.raw, err)
+		}
+		if got := validateSameHostRepoURL(tc.host, u); got != tc.want {
+			t.Errorf("validateSameHostRepoURL(%q, %q) = %q, want %q", tc.host, tc.raw, got, tc.want)
+		}
 	}
 }

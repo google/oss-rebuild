@@ -54,3 +54,40 @@ func MakeClient(ctx context.Context, cfg Config) (httpx.BasicClient, error) {
 	}
 	return client, nil
 }
+
+// WithoutRedirects returns a shallow copy of c that returns redirect responses
+// directly instead of following them. It supports *http.Client and the wrapper
+// types returned by MakeClient.
+func WithoutRedirects(c httpx.BasicClient) (httpx.BasicClient, error) {
+	switch c := c.(type) {
+	case *http.Client:
+		if c == nil {
+			return nil, errors.New("nil http client")
+		}
+		cp := *c
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return &cp, nil
+	case *httpx.WithUserAgent:
+		if c == nil {
+			return nil, errors.New("nil http client")
+		}
+		inner, err := WithoutRedirects(c.BasicClient)
+		if err != nil {
+			return nil, err
+		}
+		return &httpx.WithUserAgent{BasicClient: inner, UserAgent: c.UserAgent}, nil
+	case *gateway.Client:
+		if c == nil {
+			return nil, errors.New("nil http client")
+		}
+		inner, err := WithoutRedirects(c.RedirectClient)
+		if err != nil {
+			return nil, err
+		}
+		return &gateway.Client{RedirectClient: inner, IDClient: c.IDClient, URL: c.URL}, nil
+	default:
+		return nil, errors.Errorf("unsupported client type %T", c)
+	}
+}
