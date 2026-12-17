@@ -26,6 +26,8 @@ func TestLocationValidate(t *testing.T) {
 		{name: "template", loc: Location{Dir: "{{cookiecutter.package_name}}"}, wantErr: true},
 		{name: "submodule_with_space", loc: Location{Submodules: []Submodule{{Dir: "assets/syntaxes/02_Extra/Assembly (ARM)"}}}},
 		{name: "submodule_empty", loc: Location{Submodules: []Submodule{{Dir: ""}}}, wantErr: true},
+		{name: "submodule_dot", loc: Location{Submodules: []Submodule{{Dir: "."}}}, wantErr: true},
+		{name: "submodule_flag", loc: Location{Submodules: []Submodule{{Dir: "-o"}}}, wantErr: true},
 		{name: "submodule_parent", loc: Location{Submodules: []Submodule{{Dir: "../x"}}}, wantErr: true},
 		{name: "submodule_quote", loc: Location{Submodules: []Submodule{{Dir: "x'; id; '"}}}, wantErr: true},
 		{name: "submodule_newline", loc: Location{Submodules: []Submodule{{Dir: "x\nEOF"}}}, wantErr: true},

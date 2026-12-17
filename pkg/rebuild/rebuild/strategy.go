@@ -46,9 +46,10 @@ func (l Location) Validate() error {
 		return errors.Errorf("invalid dir: %q", l.Dir)
 	}
 	for _, s := range l.Submodules {
-		// Submodule dirs are only interpolated single-quoted and real ones contain
-		// spaces and parentheses, so only quotes and control characters are unsafe.
-		if !fs.ValidPath(s.Dir) || strings.ContainsFunc(s.Dir, func(r rune) bool { return r == '\'' || unicode.IsControl(r) }) {
+		// Submodule dirs are interpolated single-quoted and real ones contain
+		// spaces and parentheses, so allow them while rejecting ".", leading "-"
+		// (git clone parses flags after the repo argument), quotes, and controls.
+		if s.Dir == "." || strings.HasPrefix(s.Dir, "-") || !fs.ValidPath(s.Dir) || strings.ContainsFunc(s.Dir, func(r rune) bool { return r == '\'' || unicode.IsControl(r) }) {
 			return errors.Errorf("invalid submodule dir: %q", s.Dir)
 		}
 	}
