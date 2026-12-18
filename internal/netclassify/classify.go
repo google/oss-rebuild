@@ -29,6 +29,7 @@ var (
 // PyPI
 var (
 	pypiPkgRegex      = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+	pypiVerRegex      = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 	pypiFilePathRegex = regexp.MustCompile(`^/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/(?P<file>[A-Za-z0-9._+-]+)$`)
 	// https://peps.python.org/pep-0491/#file-name-convention
 	pythonWheelRegex = regexp.MustCompile(`^(?P<package>[A-Za-z0-9_.]+)-(?P<version>[A-Za-z0-9_.+]+)(?:-(?P<build>[0-9][A-Za-z0-9_.]*))?-(?P<python>[A-Za-z0-9_.]+)-(?P<abi>[A-Za-z0-9_.]+)-(?P<platform>[A-Za-z0-9_.]+)\.whl$`)
@@ -316,9 +317,22 @@ func classifyAlpine(host, p string) (Resource, error) {
 }
 
 func classifyPyPIAPI(host, p string) (Resource, error) {
+	if p == "/simple" || p == "/simple/" {
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi"}, nil
+	}
 	if rest, ok := strings.CutPrefix(p, "/simple/"); ok {
-		if pkg, ok := strings.CutSuffix(rest, "/"); ok && pypiPkgRegex.MatchString(pkg) {
+		pkg := strings.TrimSuffix(rest, "/")
+		if pypiPkgRegex.MatchString(pkg) {
 			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: pkg}, nil
+		}
+	}
+	if rest, ok := strings.CutPrefix(p, "/pypi/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) == 2 && pypiPkgRegex.MatchString(parts[0]) && parts[1] == "json" {
+			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: parts[0]}, nil
+		}
+		if len(parts) == 3 && pypiPkgRegex.MatchString(parts[0]) && pypiVerRegex.MatchString(parts[1]) && parts[2] == "json" {
+			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: parts[0], Version: parts[1]}, nil
 		}
 	}
 	return Resource{}, ErrUnclassified

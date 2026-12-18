@@ -895,6 +895,41 @@ func TestClassifyRequest(t *testing.T) {
 			path:   "/ubuntu/pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3.5_amd64.deb",
 			want:   Resource{Kind: KindArtifact, Host: "security.ubuntu.com", Ecosystem: "deb", Package: "libssl3t64", Version: "3.0.13-0ubuntu3.5", PURL: "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.5"},
 		},
+		{
+			name:   "PyPISimpleRoot",
+			scheme: "https",
+			host:   "pypi.org",
+			path:   "/simple/",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi"},
+		},
+		{
+			name:   "PyPISimpleNoTrailingSlash",
+			scheme: "https",
+			host:   "pypi.org",
+			path:   "/simple/requests",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi", Package: "requests"},
+		},
+		{
+			name:   "PyPIJSONPackage",
+			scheme: "https",
+			host:   "pypi.org",
+			path:   "/pypi/requests/json",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi", Package: "requests"},
+		},
+		{
+			name:   "PyPIJSONVersion",
+			scheme: "https",
+			host:   "pypi.org",
+			path:   "/pypi/requests/2.31.0/json",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi", Package: "requests", Version: "2.31.0"},
+		},
+		{
+			name:    "PyPIBareEndpointRejected",
+			scheme:  "https",
+			host:    "pypi.org",
+			path:    "/pypi",
+			wantErr: ErrUnclassified,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ClassifyRequest(tc.scheme, tc.host, tc.path)
