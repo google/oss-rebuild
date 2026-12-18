@@ -42,9 +42,11 @@ type EvaluateDeps struct {
 	HTTPClient     httpx.BasicClient // must not follow redirects so probes see each hop
 }
 
-// Evaluate runs deterministic strategy shape and network log verification. It
-// returns a PolicyResult summarizing whether the build is APPROVED or HELD and
-// the bounded reasons why.
+// Evaluate runs deterministic strategy shape and network log verification for
+// a completed, successful build. It returns a PolicyResult summarizing whether
+// the build is APPROVED or HELD and the bounded reasons why.
+//
+// NOTE: Callers must only invoke Evaluate after the build succeeds.
 func Evaluate(ctx context.Context, t rebuild.Target, strategy rebuild.Strategy, deps EvaluateDeps) *schema.PolicyResult {
 	res := &schema.PolicyResult{
 		Status:    schema.PolicyStatusHeld,

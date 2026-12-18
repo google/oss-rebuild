@@ -46,7 +46,7 @@ func verifyStrategy(t rebuild.Target, s rebuild.Strategy, inst rebuild.Instructi
 		diags.add("unsupported_ecosystem:" + string(t.Ecosystem))
 	}
 	var allowPlatformBase bool
-	switch s.(type) {
+	switch s := s.(type) {
 	case *pypi.PlatformWheelBuild:
 		if !isPyPIPlatformWheel(t) {
 			diags.add("strategy_target_mismatch:*pypi.PlatformWheelBuild")
@@ -77,7 +77,15 @@ func verifyStrategy(t rebuild.Target, s rebuild.Strategy, inst rebuild.Instructi
 		if t.Ecosystem != rebuild.RubyGems {
 			diags.add(fmt.Sprintf("strategy_target_mismatch:%T", s))
 		}
-	case *rebuild.ManualStrategy, *rebuild.WorkflowStrategy:
+	case *rebuild.ManualStrategy:
+	case *rebuild.WorkflowStrategy:
+		// Require git-checkout so a completed build proves Ref came from
+		// advertised branches or tags rather than a fork or open PR.
+		// TODO: Revisit verifying commit reachability directly to avoid
+		// coupling to git-checkout and post-build evaluation.
+		if len(s.Source) != 1 || s.Source[0].Uses != "git-checkout" {
+			diags.add("custom_source_step")
+		}
 	default:
 		diags.add(fmt.Sprintf("unsupported_strategy:%T", s))
 	}
@@ -153,12 +161,28 @@ func appendCanonicalRepo(dst []string, raw string) []string {
 	return append(dst, c)
 }
 
+// strictCanonicalRepo requires raw to match its canonical HTTPS repo URI
+// (ignoring case and a trailing slash or .git), since CanonicalizeRepoURI
+// matches well-known hosts anywhere in the input string and git-checkout
+// interpolates repo URLs unquoted.
+func strictCanonicalRepo(raw string) (string, bool) {
+	canon, err := uri.CanonicalizeRepoURI(raw)
+	if err != nil || !strings.EqualFold(trimRepoSuffix(raw), trimRepoSuffix(canon)) {
+		return "", false
+	}
+	return canon, true
+}
+
+func trimRepoSuffix(s string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(s, "/"), ".git")
+}
+
 func matchesCanonicalRepo(raw string, allowed []string) bool {
 	if raw == "" || len(allowed) == 0 {
 		return false
 	}
-	got, err := uri.CanonicalizeRepoURI(raw)
-	if err != nil {
+	got, ok := strictCanonicalRepo(raw)
+	if !ok {
 		return false
 	}
 	for _, want := range allowed {
