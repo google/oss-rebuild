@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/oss-rebuild/pkg/rebuild/debian"
+	"github.com/google/oss-rebuild/pkg/rebuild/flow"
 	"github.com/google/oss-rebuild/pkg/rebuild/npm"
 	"github.com/google/oss-rebuild/pkg/rebuild/pypi"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
@@ -108,6 +109,81 @@ func TestVerifyStrategy(t *testing.T) {
 			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
 			wantApproved: false,
 			wantReasons:  []string{"unverified_submodule:sub"},
+		},
+		{
+			name:   "WorkflowGitCheckoutAllowed",
+			target: npmTarget,
+			strategy: &rebuild.WorkflowStrategy{
+				Location: rebuild.Location{Repo: "https://github.com/lodash/lodash", Ref: testCommit},
+				Source:   []flow.Step{{Uses: "git-checkout"}},
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: true,
+		},
+		{
+			name:   "WorkflowCustomSourceHeld",
+			target: npmTarget,
+			strategy: &rebuild.WorkflowStrategy{
+				Location: rebuild.Location{Repo: "https://github.com/lodash/lodash", Ref: testCommit},
+				Source:   []flow.Step{{Runs: "git fetch origin " + testCommit}},
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: false,
+			wantReasons:  []string{"custom_source_step"},
+		},
+		{
+			name:   "WorkflowMultiStepSourceHeld",
+			target: npmTarget,
+			strategy: &rebuild.WorkflowStrategy{
+				Location: rebuild.Location{Repo: "https://github.com/lodash/lodash", Ref: testCommit},
+				Source:   []flow.Step{{Uses: "git-checkout"}, {Runs: "git fetch origin " + testCommit}},
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: false,
+			wantReasons:  []string{"custom_source_step"},
+		},
+		{
+			name:   "RepoDotGitTrailingSlashAllowed",
+			target: npmTarget,
+			strategy: &rebuild.ManualStrategy{
+				Location: rebuild.Location{Repo: "https://github.com/lodash/lodash.git/", Ref: testCommit},
+				Build:    "npm pack",
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: true,
+		},
+		{
+			name:   "HTTPRepoURLHeld",
+			target: npmTarget,
+			strategy: &rebuild.ManualStrategy{
+				Location: rebuild.Location{Repo: "http://github.com/lodash/lodash", Ref: testCommit},
+				Build:    "npm pack",
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: false,
+			wantReasons:  []string{"repo_mismatch:http://github.com/lodash/lodash!=https://github.com/lodash/lodash"},
+		},
+		{
+			name:   "InjectedRepoURLHeld",
+			target: npmTarget,
+			strategy: &rebuild.ManualStrategy{
+				Location: rebuild.Location{Repo: "-c remote.origin.fetch=+refs/pull/*:refs/remotes/origin/pr/* https://github.com/lodash/lodash", Ref: testCommit},
+				Build:    "npm pack",
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: false,
+			wantReasons:  []string{"repo_mismatch:-c remote.origin.fetch=+refs/pull/*:refs/remotes/origin/pr/* https://github.com/lodash/lodash!=https://github.com/lodash/lodash"},
+		},
+		{
+			name:   "UnanchoredRepoURLHeld",
+			target: npmTarget,
+			strategy: &rebuild.ManualStrategy{
+				Location: rebuild.Location{Repo: "https://evil.example/github.com/lodash/lodash", Ref: testCommit},
+				Build:    "npm pack",
+			},
+			opts:         StrategyOptions{RegistryRepos: []string{"https://github.com/lodash/lodash"}},
+			wantApproved: false,
+			wantReasons:  []string{"repo_mismatch:https://evil.example/github.com/lodash/lodash!=https://github.com/lodash/lodash"},
 		},
 		{
 			name:   "PlatformWheelBaseImageAllowed",
