@@ -98,10 +98,14 @@ func (u upstreamAt) UpstreamURL(context.Context, rebuild.Target, rebuild.Registr
 
 func TestReserveMemorySizes(t *testing.T) {
 	const repo = "https://github.com/org/repo"
-	const archive, artifact = 100 << 20, 50 << 20
+	const archive, artifact = 100 << 20, 100 << 20
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/get":
+			if r.URL.Query().Get("uri") == "" {
+				http.Error(w, "Empty URI", http.StatusBadRequest)
+				return
+			}
 			w.Header().Set("Git-Cache-Size", strconv.Itoa(archive))
 			http.Redirect(w, r, "/archive", http.StatusFound)
 		case "/artifact":
@@ -120,21 +124,23 @@ func TestReserveMemorySizes(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name         string
+		repo         string
 		artifactPath string
 		maxBytes     int64 // the git cache client's fetch budget
 		wantHeld     int64
 		wantTooLarge *gitx.RepoTooLargeError
 	}{
-		{name: "RepositoryAndArtifact", artifactPath: "/artifact", wantHeld: repoFactor*archive + artifactFactor*artifact},
-		{name: "UnsizedArtifact", artifactPath: "/missing", wantHeld: repoFactor * archive},
-		{name: "OversizeRepository", artifactPath: "/artifact", maxBytes: archive - 1, wantTooLarge: &gitx.RepoTooLargeError{URL: repo, Limit: archive - 1, Size: archive}},
+		{name: "RepositoryAndArtifact", repo: repo, artifactPath: "/artifact", wantHeld: repoFactor*archive + artifactFactor*artifact},
+		{name: "UnsizedArtifact", repo: repo, artifactPath: "/missing", wantHeld: repoFactor * archive},
+		{name: "NoRepository", artifactPath: "/artifact", wantHeld: artifactFactor * artifact},
+		{name: "OversizeRepository", repo: repo, artifactPath: "/artifact", maxBytes: archive - 1, wantTooLarge: &gitx.RepoTooLargeError{URL: repo, Limit: archive - 1, Size: archive}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewMemory(baseMemory + 4<<30)
 			deps := &InferDeps{HTTPClient: srv.Client(), Memory: m}
 			cache := &gitcache.Client{IDClient: srv.Client(), APIClient: srv.Client(), URL: u, MaxBytes: tc.maxBytes}
 			ctx := context.WithValue(t.Context(), rebuild.RepoCacheClientID, cache)
-			release, err := reserveMemory(ctx, deps, upstreamAt{url: srv.URL + tc.artifactPath}, rebuild.Target{}, rebuild.RegistryMux{}, repo)
+			release, err := reserveMemory(ctx, deps, upstreamAt{url: srv.URL + tc.artifactPath}, rebuild.Target{}, rebuild.RegistryMux{}, tc.repo)
 			defer release()
 			var tooLarge *gitx.RepoTooLargeError
 			if err != nil && !errors.As(err, &tooLarge) {
