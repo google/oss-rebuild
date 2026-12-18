@@ -24,6 +24,8 @@ func TestClassifyRebuild(t *testing.T) {
 		{"ErrorEmptyMessage", schema.RebuildStatusError, "", OutcomeFailure},
 		// A prior run already produced the attestation, so the work is done.
 		{"AlreadyExists", schema.RebuildStatusError, "attestation AlreadyExists", OutcomeAttested},
+		// A held replay stays held even if a diagnostic URL contains a cached signature.
+		{"HeldWithAlreadyExists", schema.RebuildStatusError, "executing rebuild: rpc error: code = FailedPrecondition desc = agent promotion held: unclassified_url:https://example.com/alreadyexists", OutcomeHeld},
 		// A repo name is not a cache hit.
 		{"CachedInRepoName", schema.RebuildStatusError, "clone failed [repo=https://github.com/pydanny/cached-property]: making cache request: 500 Internal Server Error", OutcomeFailure},
 		// A genuine reproduction failure, so it escalates.

@@ -16,8 +16,8 @@ type Stage string
 
 const (
 	// StageReplay re-runs a known or promoted strategy with no inference.
-	// Reserved for sibling fan-out. Nothing enqueues at it yet: every
-	// campaign starts at StageInfer.
+	// Approved agent wins transition here for attestation, while new
+	// campaigns start at StageInfer.
 	StageReplay Stage = "replay"
 	// StageInfer runs heuristic inference plus a build.
 	StageInfer Stage = "infer"
@@ -45,6 +45,8 @@ type Outcome string
 const (
 	OutcomePending   Outcome = ""          // no terminal result yet
 	OutcomeAttested  Outcome = "ATTESTED"  // reproduced, an attestation exists
+	OutcomePromoted  Outcome = "PROMOTED"  // agent reproduced and approved, queued for replay attestation
+	OutcomeHeld      Outcome = "HELD"      // agent reproduced but held by automated safety policy
 	OutcomeTransient Outcome = "TRANSIENT" // throttle or infra flake, retry same stage
 	OutcomeFailure   Outcome = "FAILURE"   // ran and failed, escalate
 	OutcomeOversize  Outcome = "OVERSIZE"  // the repository exceeds the stage's size limit, triage
@@ -75,10 +77,12 @@ type Campaign struct {
 	Attempts int     `firestore:"attempts,omitempty"`
 	Retries  int     `firestore:"retries,omitempty"` // same-stage transient retries
 
-	LastRunID    string `firestore:"last_run_id,omitempty"`
-	LastSession  string `firestore:"last_session,omitempty"`
-	TriageReason string `firestore:"triage_reason,omitempty"`
-	Jumbo        bool   `firestore:"jumbo,omitempty"` // stages get room for a large repo
+	LastRunID         string `firestore:"last_run_id,omitempty"`
+	LastSession       string `firestore:"last_session,omitempty"`
+	PromotedSession   string `firestore:"promoted_session,omitempty"`
+	PromotedIteration string `firestore:"promoted_iteration,omitempty"`
+	TriageReason      string `firestore:"triage_reason,omitempty"`
+	Jumbo             bool   `firestore:"jumbo,omitempty"` // stages get room for a large repo
 
 	Score     float64   `firestore:"score,omitempty"`      // the version's priority, copied at enqueue
 	Published time.Time `firestore:"published,omitempty"`  // DispatchOrder derives recency from this at read time, so the boost decays while the campaign waits

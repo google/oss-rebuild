@@ -90,6 +90,30 @@ func TestTick(t *testing.T) {
 			maxRetries: 0,
 			want:       Campaign{Stage: StageAgent, State: StateQueued, Outcome: OutcomeTransient, Retries: 100, Updated: now},
 		},
+		{
+			name:       "PromotedQueuesReplay",
+			in:         Campaign{Stage: StageAgent, State: StateInFlight, Retries: 2},
+			outcome:    OutcomePromoted,
+			maxRetries: 3,
+			want:       Campaign{Stage: StageReplay, State: StateQueued, Outcome: OutcomePromoted, Updated: now},
+		},
+		{
+			name:       "HeldNeedsTriage",
+			in:         Campaign{Stage: StageAgent, State: StateInFlight},
+			outcome:    OutcomeHeld,
+			maxRetries: 3,
+			want: Campaign{Stage: StageAgent, State: StateNeedsTriage, Outcome: OutcomeHeld,
+				TriageReason: "agent build held for manual review", Updated: now},
+		},
+		{
+			name:       "PromotedReplayFailureNeedsTriage",
+			in:         Campaign{Stage: StageReplay, State: StateInFlight, PromotedSession: "s1", PromotedIteration: "it1"},
+			outcome:    OutcomeFailure,
+			maxRetries: 3,
+			want: Campaign{Stage: StageReplay, State: StateNeedsTriage, Outcome: OutcomeFailure,
+				PromotedSession: "s1", PromotedIteration: "it1",
+				TriageReason: "promoted agent build failed replay", Updated: now},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, Tick(tc.in, tc.outcome, tc.maxRetries, now)); diff != "" {
