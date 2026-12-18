@@ -69,7 +69,8 @@ func reserveMemory(ctx context.Context, deps *InferDeps, rebuilder rebuild.Rebui
 	}
 	var repoSize int64
 	// TODO: Without a git cache the repository goes unreserved. Size it from repo_metrics.
-	if c, _ := ctx.Value(rebuild.RepoCacheClientID).(*gitcache.Client); c != nil {
+	// Skip sizing when repo is empty, as for ecosystems without a git repository like Debian.
+	if c, _ := ctx.Value(rebuild.RepoCacheClientID).(*gitcache.Client); c != nil && repo != "" {
 		repoSize, err = c.Size(ctx, repo)
 		// CloneRepo reports a repository the cache can't read.
 		if err != nil && !errors.Is(err, transport.ErrAuthenticationRequired) {
