@@ -15,8 +15,11 @@ import (
 var (
 	// Model names supported by VertexAI.
 
-	GeminiPro   = "gemini-3.1-pro-preview"
-	GeminiFlash = "gemini-3.7-flash"
+	GeminiPro    = "gemini-3.1-pro-preview"
+	GeminiFlash  = "gemini-3.7-flash"
+	GeminiArgon  = "gemini-4-argon"
+	GeminiCarbon = "gemini-4-carbon"
+	GeminiNeon   = "gemini-4-neon"
 
 	// Roles used for demarcating speakers.
 
