@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -48,7 +49,9 @@ var (
 
 // Maven
 var (
-	mavenSegRegex = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+	mavenSegRegex     = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+	mavenChecksumExts = []string{".sha1", ".sha256", ".sha512", ".md5", ".asc"}
+	sha256HexRegex    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // Crates (Rust)
@@ -160,10 +163,12 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return classifyStaticCrates(host, p)
 	case "index.crates.io":
 		return classifyIndexCrates(host, p)
-	case "repo1.maven.org":
+	case "repo1.maven.org", "repo.maven.apache.org":
 		return classifyMaven(host, p, "/maven2/")
 	case "plugins.gradle.org":
 		return classifyMaven(host, p, "/m2/")
+	case "plugins-artifacts.gradle.org":
+		return classifyGradlePluginArtifact(host, p)
 	case "deb.debian.org":
 		return classifyDeb(host, p, "debian", "/debian/", "/debian-security/")
 	case "security.debian.org":
@@ -607,21 +612,87 @@ func classifyMaven(host, p, prefix string) (Resource, error) {
 			return Resource{}, ErrUnclassified
 		}
 	}
-	// Require at least two group segments plus artifact, version, and filename.
-	if len(segs) < 5 {
+	last := segs[len(segs)-1]
+	if isMavenMetadataFile(last) {
+		if len(segs) < 3 {
+			return Resource{}, ErrUnclassified
+		}
+		coords := segs[:len(segs)-1]
+		var version string
+		if strings.HasSuffix(coords[len(coords)-1], "-SNAPSHOT") {
+			if len(coords) < 3 {
+				return Resource{}, ErrUnclassified
+			}
+			version = coords[len(coords)-1]
+			coords = coords[:len(coords)-1]
+		}
+		// NOTE: Group-level plugin metadata shares this path shape, so its last
+		// segment is placed in the artifact position.
+		group := strings.Join(coords[:len(coords)-1], ".")
+		artifact := coords[len(coords)-1]
+		return Resource{
+			Kind:      KindMetadata,
+			Host:      host,
+			Ecosystem: "maven",
+			Package:   group + ":" + artifact,
+			Version:   version,
+		}, nil
+	}
+	// Require at least one group segment plus artifact, version, and filename.
+	if len(segs) < 4 {
 		return Resource{}, ErrUnclassified
 	}
 	group := strings.Join(segs[:len(segs)-3], ".")
 	artifact := segs[len(segs)-3]
 	version := segs[len(segs)-2]
-	return Resource{
+	return mavenResource(host, group, artifact, version, last)
+}
+
+func isMavenMetadataFile(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "maven-metadata.xml")
+	return ok && (suffix == "" || slices.Contains(mavenChecksumExts, suffix))
+}
+
+func classifyGradlePluginArtifact(host, p string) (Resource, error) {
+	rest, ok := strings.CutPrefix(p, "/")
+	if !ok || rest == "" {
+		return Resource{}, ErrUnclassified
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) != 5 {
+		return Resource{}, ErrUnclassified
+	}
+	for _, s := range segs {
+		if !mavenSegRegex.MatchString(s) {
+			return Resource{}, ErrUnclassified
+		}
+	}
+	if !sha256HexRegex.MatchString(segs[3]) {
+		return Resource{}, ErrUnclassified
+	}
+	return mavenResource(host, segs[0], segs[1], segs[2], segs[4])
+}
+
+func mavenResource(host, group, artifact, version, filename string) (Resource, error) {
+	rest, ok := strings.CutPrefix(filename, artifact+"-"+version)
+	if !ok || (!strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "-")) {
+		return Resource{}, ErrUnclassified
+	}
+	res := Resource{
 		Kind:      KindArtifact,
 		Host:      host,
 		Ecosystem: "maven",
 		Package:   group + ":" + artifact,
 		Version:   version,
-		PURL:      fmt.Sprintf("pkg:maven/%s/%s@%s", group, artifact, version),
-	}, nil
+	}
+	for _, ext := range mavenChecksumExts {
+		if strings.HasSuffix(filename, ext) {
+			res.Kind = KindMetadata
+			return res, nil
+		}
+	}
+	res.PURL = fmt.Sprintf("pkg:maven/%s/%s@%s", group, artifact, version)
+	return res, nil
 }
 
 func classifyDeb(host, p, distro string, prefixes ...string) (Resource, error) {
