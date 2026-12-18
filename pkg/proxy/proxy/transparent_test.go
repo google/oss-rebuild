@@ -577,3 +577,129 @@ func TestRejectNonPublicDial(t *testing.T) {
 		t.Errorf("loopback server received %d requests, want 0", got)
 	}
 }
+
+func TestOutboundDNS(t *testing.T) {
+	t.Run("InternalAndLocalhostBlockedBeforeUpstream", func(t *testing.T) {
+		upstream := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{10, 0, 0, 1}})
+		svc := NewTransparentProxyService(NewTransparentProxyServer(false), nil, DisabledMode, TransparentProxyServiceOpts{
+			SkipLogging: true,
+			UpstreamDNS: upstream.addr,
+		})
+		internalCases := []struct {
+			name string
+			host string
+		}{
+			{name: "SingleLabelMetadata", host: "metadata"},
+			{name: "SingleLabelProxy", host: "proxy"},
+			{name: "MetadataGoogleInternal", host: "metadata.google.internal"},
+			{name: "MetadataGoogleInternalTrailingDot", host: "metadata.google.internal."},
+			{name: "MetadataGoogleInternalUpper", host: "METADATA.GOOGLE.INTERNAL"},
+			{name: "MetadataGoog", host: "metadata.goog"},
+			{name: "ReverseArpa", host: "1.0.0.127.in-addr.arpa"},
+			{name: "DotLocal", host: "host.local"},
+			{name: "DotLocaldomain", host: "host.localdomain"},
+			{name: "DoubleTrailingDot", host: "metadata.google.internal.."},
+			{name: "LocalhostDoubleTrailingDot", host: "localhost.."},
+		}
+		for _, tc := range internalCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, "http://"+tc.host+"/", nil)
+				if err != nil {
+					t.Fatalf("NewRequest: %v", err)
+				}
+				_, err = svc.Proxy.Tr.RoundTrip(req)
+				var dnsErr *net.DNSError
+				if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+					t.Errorf("RoundTrip(%q) err = %v, want *net.DNSError with IsNotFound", tc.host, err)
+				}
+			})
+		}
+		localhostCases := []struct {
+			name string
+			host string
+		}{
+			{name: "Localhost", host: "localhost"},
+			{name: "SubdomainLocalhost", host: "sub.localhost"},
+			{name: "LocalhostTrailingDot", host: "localhost."},
+		}
+		for _, tc := range localhostCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, "http://"+tc.host+"/", nil)
+				if err != nil {
+					t.Fatalf("NewRequest: %v", err)
+				}
+				_, err = svc.Proxy.Tr.RoundTrip(req)
+				if !errors.Is(err, errNonPublicAddr) {
+					t.Errorf("RoundTrip(%q) err = %v, want %v", tc.host, err, errNonPublicAddr)
+				}
+			})
+		}
+		if got := upstream.queries(); len(got) != 0 {
+			t.Errorf("upstream DNS received unexpected queries: %v", got)
+		}
+	})
+
+	t.Run("ExternalUsesConfiguredUpstreamRooted", func(t *testing.T) {
+		upstream := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{10, 0, 0, 1}})
+		svc := NewTransparentProxyService(NewTransparentProxyServer(false), nil, DisabledMode, TransparentProxyServiceOpts{
+			SkipLogging: true,
+			UpstreamDNS: upstream.addr,
+		})
+		for _, host := range []string{"example.com", "EXAMPLE.COM."} {
+			req, err := http.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", host, err)
+			}
+			_, err = svc.Proxy.Tr.RoundTrip(req)
+			if !errors.Is(err, errNonPublicAddr) {
+				t.Errorf("RoundTrip(%q) err = %v, want %v", host, err, errNonPublicAddr)
+			}
+			if err != nil && strings.Contains(err.Error(), "10.0.0.1") {
+				t.Errorf("RoundTrip(%q) error leaked resolved IP: %q", host, err.Error())
+			}
+		}
+		got := upstream.queries()
+		if len(got) == 0 {
+			t.Fatal("upstream DNS received 0 queries, want at least 1")
+		}
+		for _, q := range got {
+			if q != "example.com." {
+				t.Errorf("upstream DNS queried %q, want %q", q, "example.com.")
+			}
+		}
+	})
+
+	t.Run("ExternalTCPFallbackOnTruncation", func(t *testing.T) {
+		upstream := startFakeDNS(t, fakeDNSOpts{answerIP: [4]byte{10, 0, 0, 1}, truncateUDP: true})
+		svc := NewTransparentProxyService(NewTransparentProxyServer(false), nil, DisabledMode, TransparentProxyServiceOpts{
+			SkipLogging: true,
+			UpstreamDNS: upstream.addr,
+		})
+		req, err := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		_, err = svc.Proxy.Tr.RoundTrip(req)
+		if !errors.Is(err, errNonPublicAddr) {
+			t.Errorf("RoundTrip err = %v, want %v", err, errNonPublicAddr)
+		}
+		if upstream.tcpHits.Load() == 0 {
+			t.Errorf("upstream TCP DNS hits = 0, want > 0 after truncated UDP response")
+		}
+	})
+
+	t.Run("DefaultServerBlocksInternalWithoutUpstream", func(t *testing.T) {
+		srv := NewTransparentProxyServer(false)
+		for _, host := range []string{"metadata", "metadata.google.internal", "metadata.google.internal..", "localhost.."} {
+			req, err := http.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", host, err)
+			}
+			_, err = srv.Tr.RoundTrip(req)
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+				t.Errorf("RoundTrip(%q) err = %v, want *net.DNSError with IsNotFound", host, err)
+			}
+		}
+	})
+}

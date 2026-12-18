@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	defaultDNSUpstream = "8.8.8.8:53"
+	// DefaultDNSUpstream is the fallback upstream resolver for ProxyDNS.
+	DefaultDNSUpstream = "8.8.8.8:53"
 	// Empirical bound: 5s covers upstream resolution and idle TCP client reads without stalling teardown.
 	dnsTimeout = 5 * time.Second
 	// RFC 6891 section 6.2.5 recommends 4096 bytes for EDNS0 UDP payloads.
@@ -37,7 +38,7 @@ const (
 
 func resolveUpstreamDNS(configured string) string {
 	if configured == "" {
-		return defaultDNSUpstream
+		return DefaultDNSUpstream
 	}
 	if host, port, err := net.SplitHostPort(configured); err == nil {
 		if port == "" {

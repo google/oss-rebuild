@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -85,6 +86,53 @@ func rejectNonPublicControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+func newUpstreamResolver(upstreamDNS string) *net.Resolver {
+	upstream := resolveUpstreamDNS(upstreamDNS)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, upstream)
+		},
+	}
+}
+
+// newOutboundDialContext returns a DialContext that restricts outbound dials to
+// public addresses and aligns DNS resolution with ProxyDNS:
+//   - IP literals bypass DNS and are checked against the public address policy.
+//   - Localhost, internal, and malformed trailing-dot hostnames are rejected without querying DNS.
+//   - External hostnames are rooted to skip /etc/resolv.conf search domains.
+//   - Lookups use the provided resolver rather than a public fallback.
+func newOutboundDialContext(resolver *net.Resolver) func(context.Context, string, string) (net.Conn, error) {
+	// Timeout and KeepAlive match http.DefaultTransport.
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Resolver:  resolver,
+		Control:   rejectNonPublicControl,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, port, err := net.SplitHostPort(addr); err == nil {
+			if _, err := netip.ParseAddr(host); err != nil {
+				h := strings.TrimSuffix(strings.ToLower(host), ".")
+				if isLocalhostDNSName(h) {
+					return nil, errNonPublicAddr
+				}
+				if strings.HasSuffix(h, ".") || isInternalDNSName(h) {
+					return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+				}
+				// Root the hostname so Go's resolver skips /etc/resolv.conf search domains.
+				addr = net.JoinHostPort(h+".", port)
+			}
+		}
+		c, err := dialer.DialContext(ctx, network, addr)
+		if errors.Is(err, errNonPublicAddr) {
+			// Strip net.OpError's resolved IP so goproxy error responses do not disclose internal addresses.
+			return nil, errNonPublicAddr
+		}
+		return c, err
+	}
+}
+
 // ConfigureGoproxyCA sets the global intermediate CA used by goproxy.
 func ConfigureGoproxyCA(ca *tls.Certificate) {
 	// TODO: Refactor TLSConfigFromCA to support ed25519.
@@ -100,22 +148,8 @@ func NewTransparentProxyServer(verbose bool) *goproxy.ProxyHttpServer {
 	t.Verbose = verbose
 	// Ignore pre-existing http(s) proxy env vars.
 	t.ConnectDial = nil
-	// Timeout and KeepAlive match http.DefaultTransport.
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   rejectNonPublicControl,
-	}
-	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := dialer.DialContext(ctx, network, addr)
-		if errors.Is(err, errNonPublicAddr) {
-			// Strip net.OpError's resolved IP so goproxy error responses do not disclose internal addresses.
-			return nil, errNonPublicAddr
-		}
-		return c, err
-	}
 	t.Tr = &http.Transport{
-		DialContext: dialContext,
+		DialContext: newOutboundDialContext(net.DefaultResolver),
 		// Disable default insecure connection by proxy.
 		// TODO: This behavior may break clients who need to install and
 		// use custom TLS certificates. Roots could be customized on the fly to
@@ -190,6 +224,9 @@ func NewTransparentProxyService(p *goproxy.ProxyHttpServer, ca *tls.Certificate,
 	}
 	if mode != DisabledMode && opts.Policy == nil {
 		log.Fatalf("Invalid policy: %v", opts.Policy)
+	}
+	if opts.UpstreamDNS != "" && p != nil && p.Tr != nil {
+		p.Tr.DialContext = newOutboundDialContext(newUpstreamResolver(opts.UpstreamDNS))
 	}
 	networkLog := &netlog.NetworkActivityLog{}
 	if !opts.SkipLogging {
