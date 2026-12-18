@@ -4,6 +4,7 @@
 package netclassify
 
 import (
+	"cmp"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -56,9 +57,20 @@ var (
 	debMetadataRegex = regexp.MustCompile(`^(?:.*/)?(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[^/]*|Translation[^/]*|by-hash/.+)$`)
 )
 
+// misc
+var (
+	// pathEscapeReplacer decodes the only non-delimiter percent escapes seen in
+	// legitimate package and toolchain paths (apt and release asset URLs).
+	pathEscapeReplacer = strings.NewReplacer(
+		"%2b", "+", "%2B", "+",
+		"%7e", "~", "%7E", "~",
+	)
+)
+
 var (
 	ErrSkipped      = errors.New("URL skipped")
 	ErrUnclassified = errors.New("no known classifier")
+	ErrUnclean      = errors.New("unclean request")
 )
 
 // Kind categorizes a recognized network resource.
@@ -87,16 +99,21 @@ type Resource struct {
 // "http" and "https" are accepted, so callers enforcing transport policy
 // must check scheme themselves.
 //
-// It returns ErrUnclassified for unsupported schemes, unknown hosts, or
+// It returns ErrUnclean for malformed schemes, hosts, or paths (including
+// ports, trailing dots, uppercase hosts, dot segments, repeated slashes, and
+// disallowed percent escapes), and ErrUnclassified for unknown hosts or
 // unrecognized endpoints.
 func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 	if scheme != "http" && scheme != "https" {
-		return Resource{}, ErrUnclassified
+		return Resource{}, ErrUnclean
 	}
-	if !strings.HasPrefix(rawPath, "/") {
-		return Resource{}, ErrUnclassified
+	if !isValidHost(host) {
+		return Resource{}, ErrUnclean
 	}
-	p := rawPath
+	p, ok := CleanPath(rawPath)
+	if !ok {
+		return Resource{}, ErrUnclean
+	}
 	switch host {
 	case "registry-1.docker.io":
 		return classifyOCI(host, p, "")
@@ -138,11 +155,17 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 // dependencies, ErrSkipped for recognized metadata and auth endpoints, and the
 // underlying ClassifyRequest error otherwise. Query strings are ignored.
 func ClassifyURL(rawURL string) (string, error) {
+	if strings.Contains(rawURL, "#") {
+		return "", ErrUnclean
+	}
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.User != nil {
+		return "", ErrUnclean
+	}
+	if u.Host == "" {
 		return "", ErrUnclassified
 	}
-	res, err := ClassifyRequest(u.Scheme, u.Host, u.EscapedPath())
+	res, err := ClassifyRequest(u.Scheme, u.Host, cmp.Or(u.EscapedPath(), "/"))
 	if err != nil {
 		return "", err
 	}
@@ -157,6 +180,53 @@ func ClassifyURL(rawURL string) (string, error) {
 	default:
 		return "", ErrUnclassified
 	}
+}
+
+// CleanPath validates an escaped HTTP request path and decodes the allowed
+// %2b and %7e escapes in a single pass. It requires a leading slash, rejects
+// repeated slashes and dot segments, and allows only [A-Za-z0-9._~:/@+-].
+func CleanPath(rawPath string) (string, bool) {
+	if !strings.HasPrefix(rawPath, "/") {
+		return "", false
+	}
+	p := rawPath
+	if strings.IndexByte(p, '%') >= 0 {
+		p = pathEscapeReplacer.Replace(p)
+	}
+	if strings.Contains(p, "//") {
+		return "", false
+	}
+	for i := range len(p) {
+		if !isAllowedPathByte(p[i]) {
+			return "", false
+		}
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	return p, true
+}
+
+func isAllowedPathByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == '~' || b == ':' || b == '/' || b == '@' || b == '+' || b == '-'
+}
+
+func isValidHost(host string) bool {
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	for i := range len(host) {
+		b := host[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func classifyOCI(host, p, prefix string) (Resource, error) {
