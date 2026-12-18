@@ -98,15 +98,16 @@ func AgentCreateIteration(ctx context.Context, req schema.AgentCreateIterationRe
 		return nil, err
 	}
 	iteration := schema.AgentIteration{
-		ID:          iterationID,
-		SessionID:   req.SessionID,
-		Number:      session.IterationCount,
-		Strategy:    req.Strategy,
-		ObliviousID: obliviousID,
-		Status:      schema.AgentIterationStatusPending,
-		Usage:       req.Usage, // preserved across the status updates below
-		Created:     iterTime,
-		Updated:     iterTime,
+		ID:           iterationID,
+		SessionID:    req.SessionID,
+		Number:       session.IterationCount,
+		Strategy:     req.Strategy,
+		ObliviousID:  obliviousID,
+		Status:       schema.AgentIterationStatusPending,
+		Usage:        req.Usage, // preserved across the status updates below
+		AgentVersion: req.AgentVersion,
+		Created:      iterTime,
+		Updated:      iterTime,
 	}
 	// A failed insert leaves the reserved number unused.
 	if err := deps.Iterations.Insert(ctx, iteration); err != nil {
