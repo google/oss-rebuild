@@ -7,12 +7,24 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/google/oss-rebuild/internal/httpx"
+	"github.com/google/oss-rebuild/internal/netclassify"
+	"github.com/google/oss-rebuild/internal/uri"
 	"github.com/google/oss-rebuild/pkg/proxy/netlog"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	"github.com/google/oss-rebuild/pkg/rebuild/schema"
 	"github.com/pkg/errors"
+)
+
+const (
+	maxRepoRedirectHops = 5
+	repoRedirectTimeout = 10 * time.Second
 )
 
 // maxNetlogBytes bounds how much of netlog.json is read into memory during
@@ -27,6 +39,7 @@ type EvaluateDeps struct {
 	Rebuilder      rebuild.Rebuilder
 	Mux            rebuild.RegistryMux
 	PrebuildBucket string
+	HTTPClient     httpx.BasicClient // must not follow redirects so probes see each hop
 }
 
 // Evaluate runs deterministic strategy shape and network log verification. It
@@ -47,7 +60,7 @@ func Evaluate(ctx context.Context, t rebuild.Target, strategy rebuild.Strategy, 
 		return res
 	}
 	var diags diagnostics
-	registryRepos, err := resolveRegistryRepos(ctx, t, deps.Rebuilder, deps.Mux)
+	registryRepos, err := resolveRegistryRepos(ctx, deps.HTTPClient, t, inst.Location.Repo, deps.Rebuilder, deps.Mux)
 	if err != nil {
 		diags.add("repo_lookup_error:" + err.Error())
 	}
@@ -99,7 +112,7 @@ func readNetlog(ctx context.Context, store rebuild.ReadOnlyAssetStore, t rebuild
 	return &act, nil
 }
 
-func resolveRegistryRepos(ctx context.Context, t rebuild.Target, rebuilder rebuild.Rebuilder, mux rebuild.RegistryMux) ([]string, error) {
+func resolveRegistryRepos(ctx context.Context, client httpx.BasicClient, t rebuild.Target, stratRepo string, rebuilder rebuild.Rebuilder, mux rebuild.RegistryMux) ([]string, error) {
 	if rebuilder == nil {
 		return nil, nil
 	}
@@ -107,5 +120,73 @@ func resolveRegistryRepos(ctx context.Context, t rebuild.Target, rebuilder rebui
 	if err != nil {
 		return nil, err
 	}
-	return appendCanonicalRepo(nil, repo), nil
+	repos := appendCanonicalRepo(nil, repo)
+	if client != nil && len(repos) > 0 && stratRepo != "" && !matchesCanonicalRepo(stratRepo, repos) {
+		if resolved := resolveRenamedRepo(ctx, client, repos[0], stratRepo); resolved != "" {
+			repos = appendCanonicalRepo(repos, resolved)
+		}
+	}
+	return repos, nil
+}
+
+func resolveRenamedRepo(ctx context.Context, client httpx.BasicClient, repoURI, stratRepo string) string {
+	host, _ := canonicalGitRepo(repoURI)
+	wantHost, wantPath := canonicalGitRepo(stratRepo)
+	if host == "" || host != wantHost || !slices.Contains(uri.CommonRepoHosts, host) {
+		return ""
+	}
+	want := "https://" + wantHost + wantPath
+	probeCtx, cancel := context.WithTimeout(ctx, repoRedirectTimeout)
+	defer cancel()
+	current := repoURI
+	for range maxRepoRedirectHops {
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, current, nil)
+		if err != nil {
+			return ""
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return ""
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMovedPermanently && resp.StatusCode != http.StatusPermanentRedirect {
+			return ""
+		}
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc == "" {
+			return ""
+		}
+		nextURL, err := req.URL.Parse(loc)
+		if err != nil {
+			return ""
+		}
+		next := validateSameHostRepoURL(host, nextURL)
+		if next == "" || strings.EqualFold(next, current) {
+			return ""
+		}
+		if strings.EqualFold(next, want) {
+			return next
+		}
+		current = next
+	}
+	return ""
+}
+
+func validateSameHostRepoURL(wantHost string, u *url.URL) string {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	if !strings.EqualFold(u.Host, wantHost) && !strings.EqualFold(u.Host, wantHost+":443") {
+		return ""
+	}
+	rawPath := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(u.EscapedPath()), "/"), ".git")
+	p, ok := netclassify.CleanPath(rawPath)
+	if !ok {
+		return ""
+	}
+	candidate := wantHost + p
+	if uri.FindCommonRepo(candidate) != candidate {
+		return ""
+	}
+	return "https://" + candidate
 }

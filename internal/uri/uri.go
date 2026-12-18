@@ -18,6 +18,14 @@ var (
 	gitlabRE    = re.MustCompile(`(?i)\bgitlab(?:\.com[:/]|:)([\w-]+(?:/[\w.-]+)+)`)
 	bitbucketRE = re.MustCompile(`(?i)\bbitbucket(?:\.org[:/]|:)([\w-]+/[\w-\.]+)`)
 	codebergRE  = re.MustCompile(`(?i)\bcodeberg(?:\.org[:/]|:)([\w-]+/[\w-\.]+)`)
+	// CommonRepoHosts lists the well-known public git hosts recognized by
+	// CanonicalizeRepoURI and FindCommonRepos.
+	CommonRepoHosts = []string{
+		"github.com",
+		"gitlab.com",
+		"bitbucket.org",
+		"codeberg.org",
+	}
 	commonRepos = []*re.Regexp{
 		githubRE,
 		gitlabRE,
