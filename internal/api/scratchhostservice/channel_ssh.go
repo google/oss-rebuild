@@ -6,7 +6,8 @@ package scratchhostservice
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/pem"
@@ -43,9 +44,9 @@ type SSHDialer struct {
 	pins map[string]ssh.PublicKey // guest address -> host key it booted with
 }
 
-// NewSSHDialer returns an SSHDialer over a freshly generated ed25519 key.
+// NewSSHDialer returns an SSHDialer over a freshly generated ECDSA P-384 key.
 func NewSSHDialer(cfg SSHConfig) (*SSHDialer, error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, errors.Wrap(err, "generating channel key")
 	}
@@ -70,11 +71,11 @@ type GuestCredential struct {
 // GuestCredential generates and pins a host key for the guest booting at
 // addr, and returns it with the broker's authorized_keys line.
 func (d *SSHDialer) GuestCredential(addr string) (GuestCredential, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return GuestCredential{}, errors.Wrap(err, "generating host key")
 	}
-	hostKey, err := ssh.NewPublicKey(pub)
+	hostKey, err := ssh.NewPublicKey(&priv.PublicKey)
 	if err != nil {
 		return GuestCredential{}, errors.Wrap(err, "host public key")
 	}
@@ -111,6 +112,7 @@ func (d *SSHDialer) dial(ctx context.Context, addr string) (*sshChannel, error) 
 	}
 	_ = conn.SetDeadline(deadline)
 	cc, chans, reqs, err := ssh.NewClientConn(conn, target, &ssh.ClientConfig{
+		Config:            ssh.Config{KeyExchanges: []string{ssh.KeyExchangeECDHP384}},
 		User:              d.cfg.User,
 		Auth:              []ssh.AuthMethod{ssh.PublicKeys(d.signer)},
 		HostKeyCallback:   ssh.FixedHostKey(hostKey),
