@@ -1034,7 +1034,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					echo 'Starting rebuild for {Ecosystem:npm Package:test-package Version:1.0.0 Artifact:test-package-1.0.0.tgz}'
 					curl -f https://storage.googleapis.com/bucket/proxy > proxy
 					chmod +x proxy
-					docker network create proxynet
+					docker network create --internal proxynet
 					useradd --system proxyu
 					uid=$(id -u proxyu)
 					dnsIP=$(getent ahostsv4 169.254.169.254)
@@ -1145,7 +1145,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					(printf "Authorization: Bearer "; cat /tmp/token) > /tmp/auth_header
 					curl -f https://storage.googleapis.com/bucket/proxy > proxy
 					chmod +x proxy
-					docker network create proxynet
+					docker network create --internal proxynet
 					useradd --system proxyu
 					uid=$(id -u proxyu)
 					dnsIP=$(getent ahostsv4 169.254.169.254)
