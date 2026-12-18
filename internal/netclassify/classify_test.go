@@ -6,6 +6,8 @@ package netclassify
 import (
 	"errors"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestClassifyURL(t *testing.T) {
@@ -32,9 +34,9 @@ func TestClassifyURL(t *testing.T) {
 			want: "pkg:docker-blob/library/alpine@sha256:ae65dbf8749a7d4527648ccee1fa3deb6bfcae34cbc30fc67aa45c44dcaa90ee",
 		},
 		{
-			name:    "skipped docker blob upload",
+			name:    "unclassified docker blob upload",
 			url:     "https://registry-1.docker.io/v2/library/alpine/blobs/uploads",
-			wantErr: ErrSkipped,
+			wantErr: ErrUnclassified,
 		},
 		{
 			name:    "CloudflareR2WildcardRejected",
@@ -49,9 +51,9 @@ func TestClassifyURL(t *testing.T) {
 			want: "pkg:github/foo/bar",
 		},
 		{
-			name:    "skipped git URL",
+			name:    "unclassified git URL",
 			url:     "https://github.com/foo/bar/git-receive-pack",
-			wantErr: ErrSkipped,
+			wantErr: ErrUnclassified,
 		},
 
 		// Alpine URL tests
@@ -232,6 +234,11 @@ func TestClassifyURL(t *testing.T) {
 
 		// Other cases
 		{
+			name:    "QueryIgnoredOnKnownEndpoint",
+			url:     "https://github.com/foo/bar/info/refs?service=git-upload-pack",
+			wantErr: ErrSkipped,
+		},
+		{
 			name:    "unknown URL",
 			url:     "https://example.com/invalid",
 			want:    "",
@@ -263,58 +270,239 @@ func TestClassifyURL(t *testing.T) {
 	}
 }
 
-func TestClassifyPyPIFile(t *testing.T) {
+func TestParsePyPIFile(t *testing.T) {
 	tests := []struct {
 		name    string
 		fname   string
-		want    string
+		wantPkg string
+		wantVer string
 		wantErr error
 	}{
 		{
-			name:  "valid wheel file",
-			fname: "package-1.0.0-py3-none-any.whl",
-			want:  "pkg:pypi/package@1.0.0",
+			name:    "ValidWheel",
+			fname:   "package-1.0.0-py3-none-any.whl",
+			wantPkg: "package",
+			wantVer: "1.0.0",
 		},
 		{
-			name:    "metadata file",
-			fname:   "package-1.0.0-py3-none-any.whl.metadata",
-			wantErr: ErrSkipped,
-		},
-		{
-			name:    "egg file",
+			name:    "EggRejected",
 			fname:   "package-1.0.0.egg",
 			wantErr: ErrUnclassified,
 		},
 		{
-			name:  "source distribution tar.gz",
-			fname: "package-1.0.0.tar.gz",
-			want:  "pkg:pypi/package@1.0.0",
+			name:    "SourceTarGz",
+			fname:   "package-1.0.0.tar.gz",
+			wantPkg: "package",
+			wantVer: "1.0.0",
 		},
 		{
-			name:  "source distribution zip",
-			fname: "package-1.0.0.zip",
-			want:  "pkg:pypi/package@1.0.0",
+			name:    "SourceZip",
+			fname:   "package-1.0.0.zip",
+			wantPkg: "package",
+			wantVer: "1.0.0",
 		},
 		{
-			name:    "invalid filename format",
+			name:    "InvalidWheel",
+			fname:   "bad.whl",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "InvalidFormat",
 			fname:   "invalid-format",
-			wantErr: ErrBadPySource,
+			wantErr: ErrUnclassified,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := classifyPyPIFile(tt.fname)
-			if tt.wantErr != nil {
-				if err == nil {
-					t.Errorf("classifyPyPIFile() error = nil, wantErr %v", tt.wantErr)
-				} else if !errors.Is(err, tt.wantErr) {
-					t.Errorf("classifyPyPIFile() error = %v, wantErr %v", err, tt.wantErr)
+			pkg, ver, err := parsePyPIFile(tt.fname)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("parsePyPIFile(%q) err = %v, want %v", tt.fname, err, tt.wantErr)
+			}
+			if pkg != tt.wantPkg || ver != tt.wantVer {
+				t.Errorf("parsePyPIFile(%q) = (%q, %q), want (%q, %q)", tt.fname, pkg, ver, tt.wantPkg, tt.wantVer)
+			}
+		})
+	}
+}
+
+func TestClassifyRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		scheme  string
+		host    string
+		path    string
+		want    Resource
+		wantErr error
+	}{
+		{
+			name:    "LookalikeGradleHost",
+			scheme:  "https",
+			host:    "pluginsxgradle.org",
+			path:    "/m2/com/foo/bar/1.0/bar-1.0.jar",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:   "PlainHTTPRegistryClassified",
+			scheme: "http",
+			host:   "pypi.org",
+			path:   "/simple/requests/",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi", Package: "requests"},
+		},
+		{
+			name:   "DebianSecurityOnMainHost",
+			scheme: "http",
+			host:   "deb.debian.org",
+			path:   "/debian-security/dists/stable-security/InRelease",
+			want:   Resource{Kind: KindMetadata, Host: "deb.debian.org", Ecosystem: "deb"},
+		},
+		{
+			name:    "DebianHostPrefixMismatchRejected",
+			scheme:  "http",
+			host:    "deb.debian.org",
+			path:    "/ubuntu/dists/noble/InRelease",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "UbuntuHostPrefixMismatchRejected",
+			scheme:  "http",
+			host:    "archive.ubuntu.com",
+			path:    "/debian/dists/bookworm/InRelease",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "NPMEmptyScopeRejected",
+			scheme:  "https",
+			host:    "registry.npmjs.org",
+			path:    "/@/pkg/1.0.0",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "GitHubReleaseAssetRejected",
+			scheme:  "https",
+			host:    "github.com",
+			path:    "/owner/repo/releases/download/v1.0.0/pkg-1.0.0.whl",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "GitHubRawFileRejected",
+			scheme:  "https",
+			host:    "github.com",
+			path:    "/owner/repo/raw/main/dist/index.js",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:    "GitHubReceivePackRejected",
+			scheme:  "https",
+			host:    "github.com",
+			path:    "/owner/repo/git-receive-pack",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:   "GitHubInfoRefs",
+			scheme: "https",
+			host:   "github.com",
+			path:   "/owner/repo.git/info/refs",
+			want:   Resource{Kind: KindMetadata, Host: "github.com", Ecosystem: "github", Repo: "owner/repo"},
+		},
+		{
+			name:   "GitHubUploadPack",
+			scheme: "https",
+			host:   "github.com",
+			path:   "/owner/repo.git/git-upload-pack",
+			want:   Resource{Kind: KindGit, Host: "github.com", Ecosystem: "github", Repo: "owner/repo", PURL: "pkg:github/owner/repo"},
+		},
+		{
+			name:    "OCIUploadsRejected",
+			scheme:  "https",
+			host:    "registry-1.docker.io",
+			path:    "/v2/library/alpine/blobs/uploads",
+			wantErr: ErrUnclassified,
+		},
+		{
+			name:   "DockerAuthToken",
+			scheme: "https",
+			host:   "auth.docker.io",
+			path:   "/token",
+			want:   Resource{Kind: KindAuth, Host: "auth.docker.io", Ecosystem: "docker"},
+		},
+		{
+			name:   "CratesAPIMetadata",
+			scheme: "https",
+			host:   "crates.io",
+			path:   "/api/v1/crates/serde/1.0.200/dependencies",
+			want:   Resource{Kind: KindMetadata, Host: "crates.io", Ecosystem: "cargo", Package: "serde", Version: "1.0.200"},
+		},
+		{
+			name:   "CratesAPIDownload",
+			scheme: "https",
+			host:   "crates.io",
+			path:   "/api/v1/crates/serde/1.0.200/download",
+			want:   Resource{Kind: KindArtifact, Host: "crates.io", Ecosystem: "cargo", Package: "serde", Version: "1.0.200", PURL: "pkg:cargo/serde@1.0.200"},
+		},
+		{
+			name:   "NPMVersionMetadata",
+			scheme: "https",
+			host:   "registry.npmjs.org",
+			path:   "/lodash/4.17.21",
+			want:   Resource{Kind: KindMetadata, Host: "registry.npmjs.org", Ecosystem: "npm", Package: "lodash", Version: "4.17.21"},
+		},
+		{
+			name:   "NPMTarball",
+			scheme: "https",
+			host:   "registry.npmjs.org",
+			path:   "/lodash/-/lodash-4.17.21.tgz",
+			want:   Resource{Kind: KindArtifact, Host: "registry.npmjs.org", Ecosystem: "npm", Package: "lodash", Version: "4.17.21", PURL: "pkg:npm/lodash@4.17.21"},
+		},
+		{
+			name:   "MavenArtifact",
+			scheme: "https",
+			host:   "repo1.maven.org",
+			path:   "/maven2/com/google/guava/guava/33.0.0-jre/guava-33.0.0-jre.jar",
+			want:   Resource{Kind: KindArtifact, Host: "repo1.maven.org", Ecosystem: "maven", Package: "com.google.guava:guava", Version: "33.0.0-jre", PURL: "pkg:maven/com.google.guava/guava@33.0.0-jre"},
+		},
+		{
+			name:   "GradlePluginPortalArtifact",
+			scheme: "https",
+			host:   "plugins.gradle.org",
+			path:   "/m2/com/example/plugin/1.0.0/plugin-1.0.0.jar",
+			want:   Resource{Kind: KindArtifact, Host: "plugins.gradle.org", Ecosystem: "maven", Package: "com.example:plugin", Version: "1.0.0", PURL: "pkg:maven/com.example/plugin@1.0.0"},
+		},
+		{
+			name:   "PyPISimplePreservesPackage",
+			scheme: "https",
+			host:   "pypi.org",
+			path:   "/simple/Requests/",
+			want:   Resource{Kind: KindMetadata, Host: "pypi.org", Ecosystem: "pypi", Package: "Requests"},
+		},
+		{
+			name:   "PyPIWheelMetadataPreservesPackage",
+			scheme: "https",
+			host:   "files.pythonhosted.org",
+			path:   "/packages/84/c2/80633736cd183ee4a62107413def345f7e6e3c01563dbca1417363cf957e/build-1.2.2.post1-py3-none-any.whl.metadata",
+			want:   Resource{Kind: KindMetadata, Host: "files.pythonhosted.org", Ecosystem: "pypi", Package: "build", Version: "1.2.2.post1"},
+		},
+		{
+			name:    "PyPIMalformedMetadataRejected",
+			scheme:  "https",
+			host:    "files.pythonhosted.org",
+			path:    "/packages/84/c2/80633736cd183ee4a62107413def345f7e6e3c01563dbca1417363cf957e/bad.whl.metadata",
+			wantErr: ErrUnclassified,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ClassifyRequest(tc.scheme, tc.host, tc.path)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("ClassifyRequest(%q, %q, %q) err = %v, want %v", tc.scheme, tc.host, tc.path, err, tc.wantErr)
 				}
-			} else if err != nil {
-				t.Errorf("classifyPyPIFile() unexpected error = %v", err)
-			} else if got != tt.want {
-				t.Errorf("classifyPyPIFile() = %v, want %v", got, tt.want)
+				return
+			}
+			if err != nil {
+				t.Fatalf("ClassifyRequest(%q, %q, %q) unexpected err: %v", tc.scheme, tc.host, tc.path, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ClassifyRequest(%q, %q, %q) mismatch (-want +got):\n%s", tc.scheme, tc.host, tc.path, diff)
 			}
 		})
 	}
