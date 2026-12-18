@@ -410,6 +410,22 @@ func (a RebuildAttempt) Timings() rebuild.Timings {
 	return t
 }
 
+// PolicyStatus is the outcome of a server-side policy evaluation.
+type PolicyStatus string
+
+const (
+	PolicyStatusApproved PolicyStatus = "APPROVED"
+	PolicyStatusHeld     PolicyStatus = "HELD"
+)
+
+// PolicyResult records the server-side policy evaluation of a build,
+// covering strategy and network log checks.
+type PolicyResult struct {
+	Status    PolicyStatus `json:"status,omitempty" firestore:"status,omitempty"`
+	Reasons   []string     `json:"reasons,omitempty" firestore:"reasons,omitempty"`
+	Evaluated time.Time    `json:"evaluated,omitzero" firestore:"evaluated,omitempty"`
+}
+
 // Run stores metadata on an execution grouping.
 type Run struct {
 	ID            string    `firestore:"id,omitempty"`
@@ -690,14 +706,15 @@ type AgentSession struct {
 
 // AgentIteration stores iteration metadata in Firestore
 type AgentIteration struct {
-	ID          string            `firestore:"id,omitempty"`
-	SessionID   string            `firestore:"session_id,omitempty"`
-	Number      int               `firestore:"number,omitempty"`
-	Strategy    *StrategyOneOf    `firestore:"strategy,omitempty"`
-	ObliviousID string            `firestore:"build_id,omitempty"`
-	Status      string            `firestore:"status,omitempty"`
-	Result      *AgentBuildResult `firestore:"result,omitempty"`
-	Usage       *TokenUsage       `firestore:"usage,omitempty"` // LLM tokens attributed to this iteration
-	Created     time.Time         `firestore:"created,omitempty"`
-	Updated     time.Time         `firestore:"updated,omitempty"`
+	ID           string            `firestore:"id,omitempty"`
+	SessionID    string            `firestore:"session_id,omitempty"`
+	Number       int               `firestore:"number,omitempty"`
+	Strategy     *StrategyOneOf    `firestore:"strategy,omitempty"`
+	ObliviousID  string            `firestore:"build_id,omitempty"`
+	Status       string            `firestore:"status,omitempty"`
+	Result       *AgentBuildResult `firestore:"result,omitempty"`
+	PolicyResult *PolicyResult     `firestore:"policy_result,omitempty"`
+	Usage        *TokenUsage       `firestore:"usage,omitempty"` // LLM tokens attributed to this iteration
+	Created      time.Time         `firestore:"created,omitempty"`
+	Updated      time.Time         `firestore:"updated,omitempty"`
 }
