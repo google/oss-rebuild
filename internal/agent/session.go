@@ -122,6 +122,7 @@ type RunSessionDeps struct {
 	RegistryClient     httpx.BasicClient // Upstream registry requests via the session's identified egress path.
 	ScratchRunner      *ScratchRunner    // When set, each iteration builds on the scratch VM. Only verified successes reach the iteration API, as GCB confirmations.
 	Model              string            // Gemini model id for the session's calls. Empty selects llm.GeminiPro.
+	AgentVersion       string            // Reported on each created iteration, empty when unstamped.
 	GitCache           *gitcache.Client  // When set, iteration inference repo clones go through the git-cache.
 	CratesRegistryStub api.StubFn[cratesregistryservice.FindRegistryCommitRequest, cratesregistryservice.FindRegistryCommitResponse]
 	CratesCache        *cratesregistryservice.Cache // Inference's crates.io metadata.
@@ -219,6 +220,7 @@ func doIteration(ctx context.Context, sessionID string, iterNum int, agent Agent
 		Strategy:            s,
 		Usage:               iterUsage,
 		BuildTimeoutSeconds: int(confirmationTimeout(verified).Seconds()),
+		AgentVersion:        deps.AgentVersion,
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "executing build")

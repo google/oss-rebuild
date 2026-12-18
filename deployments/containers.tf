@@ -85,7 +85,11 @@ locals {
     }
     agent = {
       dockerfile = "build/package/Dockerfile.agent"
-      build_args = ["DEBUG=${terraform_data.debug.output}"]
+      build_args = [
+        "DEBUG=${terraform_data.debug.output}",
+        "BUILD_REPO=${var.repo}",
+        "BUILD_VERSION=${terraform_data.service_version.output}"
+      ]
     }
     crates-registry = {
       dockerfile = "build/package/Dockerfile.crates-registry"

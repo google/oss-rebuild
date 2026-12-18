@@ -19,6 +19,7 @@ import (
 	"github.com/google/oss-rebuild/internal/agent"
 	"github.com/google/oss-rebuild/internal/api/cratesregistryservice"
 	"github.com/google/oss-rebuild/internal/api/inferenceservice"
+	"github.com/google/oss-rebuild/internal/buildinfo"
 	"github.com/google/oss-rebuild/internal/gitcache"
 	"github.com/google/oss-rebuild/internal/httpegress"
 	"github.com/google/oss-rebuild/pkg/act"
@@ -207,6 +208,7 @@ func main() {
 		RegistryClient:     regclient,
 		Retrier:            agent.NewRetrier(),
 		Model:              *model,
+		AgentVersion:       buildinfo.Version,
 		GitCache:           gitCache,
 		CratesRegistryStub: cratesRegistryStub,
 		CratesCache:        cratesCache,

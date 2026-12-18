@@ -609,6 +609,7 @@ type AgentCreateIterationRequest struct {
 	Strategy            *StrategyOneOf `form:",required"`
 	Usage               *TokenUsage    `form:""` // LLM tokens consumed producing this iteration
 	BuildTimeoutSeconds int            `form:""` // clamped by the service, 0 for the max
+	AgentVersion        string         `form:""` // agent-reported build version, empty when unstamped
 }
 
 // AgentBuildTimeoutMax bounds an iteration's build. The service blocks on it
@@ -714,7 +715,8 @@ type AgentIteration struct {
 	Status       string            `firestore:"status,omitempty"`
 	Result       *AgentBuildResult `firestore:"result,omitempty"`
 	PolicyResult *PolicyResult     `firestore:"policy_result,omitempty"`
-	Usage        *TokenUsage       `firestore:"usage,omitempty"` // LLM tokens attributed to this iteration
+	Usage        *TokenUsage       `firestore:"usage,omitempty"`         // LLM tokens attributed to this iteration
+	AgentVersion string            `firestore:"agent_version,omitempty"` // agent-reported build version, possibly empty
 	Created      time.Time         `firestore:"created,omitempty"`
 	Updated      time.Time         `firestore:"updated,omitempty"`
 }

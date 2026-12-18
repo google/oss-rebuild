@@ -135,6 +135,24 @@ func TestDoIterationAttachesUsageDelta(t *testing.T) {
 	}
 }
 
+func TestDoIterationAttachesAgentVersion(t *testing.T) {
+	const want = "v0.0.0-20260101000000-0123456789ab"
+	var got string
+	deps := RunSessionDeps{
+		AgentVersion: want,
+		IterationStub: func(_ context.Context, req schema.AgentCreateIterationRequest) (*schema.AgentCreateIterationResponse, error) {
+			got = req.AgentVersion
+			return &schema.AgentCreateIterationResponse{Iteration: &schema.AgentIteration{Status: schema.AgentIterationStatusFailed}}, nil
+		},
+	}
+	if _, err := doIteration(context.Background(), "sess", 1, &fakeAgent{strategy: testStrategy()}, deps); err != nil {
+		t.Fatalf("doIteration: %v", err)
+	}
+	if got != want {
+		t.Errorf("AgentVersion = %q, want %q", got, want)
+	}
+}
+
 // testTarball returns a minimal valid .tgz (one file) usable as both the
 // rebuilt artifact and the faked upstream so verification finds a match.
 func testTarball(t *testing.T) []byte {
