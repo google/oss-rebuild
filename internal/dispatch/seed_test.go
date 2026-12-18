@@ -5,6 +5,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -74,7 +75,33 @@ func TestPassSeedsAgentLaunches(t *testing.T) {
 	s := sibling("sib", "0.9.0", schema.AgentCompleteReasonSuccess, testNow)
 	s.Target.Package, s.Target.Artifact = c.Package, c.Package+"-0.9.0.tgz"
 	d.Sessions.Insert(ctx, s)
-	d.Iterations.Insert(ctx, schema.AgentIteration{ID: s.SuccessIteration, SessionID: s.ID, Strategy: strategy})
+	d.Iterations.Insert(ctx, schema.AgentIteration{
+		ID:           s.SuccessIteration,
+		SessionID:    s.ID,
+		Status:       schema.AgentIterationStatusSuccess,
+		Strategy:     strategy,
+		PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+	})
+	// Add closer ineligible siblings to verify only approved iterations seed.
+	approved := &schema.PolicyResult{Status: schema.PolicyStatusApproved}
+	for _, skip := range []struct {
+		id, version string
+		it          *schema.AgentIteration
+	}{
+		{"held-sib", "0.9.9", &schema.AgentIteration{Status: schema.AgentIterationStatusSuccess, Strategy: strategy, PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusHeld}}},
+		{"legacy-sib", "0.9.8", &schema.AgentIteration{Status: schema.AgentIterationStatusSuccess, Strategy: strategy}},
+		{"failed-sib", "0.9.7", &schema.AgentIteration{Status: schema.AgentIterationStatusFailed, Strategy: strategy, PolicyResult: approved}},
+		{"nostrat-sib", "0.9.6", &schema.AgentIteration{Status: schema.AgentIterationStatusSuccess, PolicyResult: approved}},
+		{"missing-sib", "0.9.5", nil},
+	} {
+		sib := sibling(skip.id, skip.version, schema.AgentCompleteReasonSuccess, testNow)
+		sib.Target.Package, sib.Target.Artifact = c.Package, c.Package+"-"+skip.version+".tgz"
+		d.Sessions.Insert(ctx, sib)
+		if skip.it != nil {
+			skip.it.ID, skip.it.SessionID = sib.SuccessIteration, sib.ID
+			d.Iterations.Insert(ctx, *skip.it)
+		}
+	}
 	d.Pass(ctx, []scheduler.Campaign{c}, new(scheduler.Budget))
 	if len(f.agents) != 1 {
 		t.Fatalf("agent launches = %d, want 1", len(f.agents))
@@ -88,5 +115,39 @@ func TestPassSeedsAgentLaunches(t *testing.T) {
 	}
 	if req.MaxIterations != 6 {
 		t.Errorf("max iterations = %d, want 6 with the seed's build", req.MaxIterations)
+	}
+}
+
+type errIterations struct {
+	db.Iterations
+	failSession string
+	err         error
+}
+
+func (e errIterations) Get(ctx context.Context, key db.IterationKey) (schema.AgentIteration, error) {
+	if key.SessionID == e.failSession {
+		return schema.AgentIteration{}, e.err
+	}
+	return e.Iterations.Get(ctx, key)
+}
+
+func TestSeedForIterationGetError(t *testing.T) {
+	ctx := context.Background()
+	wantErr := errors.New("boom")
+	d := newTestDispatcher(Config{}, &fakeAPI{})
+	d.Iterations = errIterations{Iterations: db.NewMemoryIterations(), failSession: "near", err: wantErr}
+	far := sibling("far", "0.9.0", schema.AgentCompleteReasonSuccess, testNow)
+	d.Sessions.Insert(ctx, far)
+	d.Iterations.Insert(ctx, schema.AgentIteration{
+		ID:           far.SuccessIteration,
+		SessionID:    far.ID,
+		Status:       schema.AgentIterationStatusSuccess,
+		Strategy:     &schema.StrategyOneOf{ManualStrategy: &rebuild.ManualStrategy{Build: "npm pack"}},
+		PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+	})
+	d.Sessions.Insert(ctx, sibling("near", "0.9.9", schema.AgentCompleteReasonSuccess, testNow))
+	target := rebuild.Target{Ecosystem: "npm", Package: "p", Version: "1.0.0", Artifact: "p-1.0.0.tgz"}
+	if seed, err := d.seedFor(ctx, target); !errors.Is(err, wantErr) || seed != nil {
+		t.Fatalf("seedFor() = (%+v, %v), want (nil, %v)", seed, err, wantErr)
 	}
 }

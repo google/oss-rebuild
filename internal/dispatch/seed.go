@@ -16,26 +16,42 @@ import (
 	"github.com/pkg/errors"
 )
 
-// seedFor is the confirmed build of t's nearest reproduced sibling, if any.
+// seedFor is the approved confirmed build of t's nearest reproduced sibling, if any.
 func (d *Dispatcher) seedFor(ctx context.Context, t rebuild.Target) (*schema.AgentSeed, error) {
 	sessions, err := d.Sessions.ListPackage(ctx, t.Ecosystem, t.Package)
 	if err != nil {
 		return nil, errors.Wrap(err, "listing the package's sessions")
 	}
-	s := nearestSibling(t, sessions)
-	if s == nil {
-		return nil, nil
+	for _, s := range orderedSiblings(t, sessions) {
+		it, err := d.Iterations.Get(ctx, db.IterationKey{SessionID: s.ID, ID: s.SuccessIteration})
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, errors.Wrapf(err, "reading the confirmed build of session %s", s.ID)
+		}
+		if it.Status != schema.AgentIterationStatusSuccess || it.Strategy == nil {
+			continue
+		}
+		if it.PolicyResult == nil || it.PolicyResult.Status != schema.PolicyStatusApproved {
+			continue
+		}
+		return &schema.AgentSeed{Version: s.Target.Version, Session: s.ID, Strategy: it.Strategy}, nil
 	}
-	it, err := d.Iterations.Get(ctx, db.IterationKey{SessionID: s.ID, ID: s.SuccessIteration})
-	if err != nil {
-		return nil, errors.Wrapf(err, "reading the confirmed build of session %s", s.ID)
-	}
-	return &schema.AgentSeed{Version: s.Target.Version, Session: s.ID, Strategy: it.Strategy}, nil
+	return nil, nil
 }
 
 // nearestSibling is the session that reproduced the version of t's package
 // nearest t with the same artifact kind, the latest on a tie.
 func nearestSibling(t rebuild.Target, sessions []schema.AgentSession) *schema.AgentSession {
+	ordered := orderedSiblings(t, sessions)
+	if len(ordered) == 0 {
+		return nil
+	}
+	return ordered[0]
+}
+
+func orderedSiblings(t rebuild.Target, sessions []schema.AgentSession) []*schema.AgentSession {
 	var cands []*schema.AgentSession
 	versions := []string{t.Version}
 	for i, s := range sessions {
@@ -64,7 +80,8 @@ func nearestSibling(t rebuild.Target, sessions []schema.AgentSession) *schema.Ag
 		d := pos[s.Target.Version] - pos[t.Version]
 		return max(d, -d)
 	}
-	return slices.MinFunc(cands, func(a, b *schema.AgentSession) int {
+	slices.SortStableFunc(cands, func(a, b *schema.AgentSession) int {
 		return cmp.Or(cmp.Compare(dist(a), dist(b)), b.Updated.Compare(a.Updated))
 	})
+	return cands
 }
