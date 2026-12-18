@@ -391,6 +391,24 @@ func TestAgentConfirmedBuilds(t *testing.T) {
 		AND packages_attempted=4 AND packages_ever_built=3 AND packages_current=3`, "1")
 }
 
+func TestPromotedAgentAttempts(t *testing.T) {
+	replayWin := attempt("pypi", "pkgA", "1.0", "r2", true, schema.RebuildStatusSuccess, at(time.Hour))
+	replayWin.Provenance = &schema.StrategyProvenance{Agent: &schema.AgentRun{SessionID: "s1", IterationID: "it1", Version: "v0.0.0-20260101000000-0123456789ab"}}
+	replayFail := attempt("pypi", "pkgB", "1.0", "r3", false, schema.RebuildStatusFailure, at(0))
+	replayFail.Provenance = &schema.StrategyProvenance{Agent: &schema.AgentRun{SessionID: "s2", IterationID: "it2"}}
+	db, _ := fill(t, &fakeSource{
+		attempts: []schema.RebuildAttempt{
+			attempt("pypi", "pkgA", "1.0", "r1", false, schema.RebuildStatusFailure, at(0)),
+			replayWin,
+			replayFail,
+			attempt("pypi", "pkgB", "1.0", "r4", true, schema.RebuildStatusSuccess, at(time.Hour)),
+		},
+	})
+	assertCount(t, db, "SELECT count(*) FROM attempts WHERE run_id IN ('r2','r3') AND mechanism='agent'", "2")
+	assertCount(t, db, "SELECT count(*) FROM version_stats WHERE package='pkgA' AND current=1 AND flaky=0 AND first_success_mechanism='agent'", "1")
+	assertCount(t, db, "SELECT count(*) FROM version_stats WHERE package='pkgB' AND current=1 AND flaky=0", "1")
+}
+
 func TestCoverageWeekly(t *testing.T) {
 	// Week of 2026-06-29: pkgA 1.0 builds and pkgB 1.0 fails. Week of
 	// 2026-07-06: pkgA 2.0 arrives and fails, breaking the package. Both

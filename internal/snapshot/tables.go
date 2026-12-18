@@ -56,7 +56,7 @@ const (
 	ObservationSourceScratch = "scratch_vm"
 )
 
-// MechanismAgent marks agent builds, which carry no strategy provenance.
+// MechanismAgent marks agent-produced builds.
 const MechanismAgent = "agent"
 
 // CompletedBuilds unions the agent's confirmed builds into the completed
@@ -191,7 +191,8 @@ camp AS (
 	FROM campaigns WHERE published IS NOT NULL GROUP BY 1, 2, 3),
 by_artifact AS (
 	SELECT ecosystem, package, version, artifact,
-		max(success) AS succeeded, max(success = 0) AS failed,
+		max(success) AS succeeded,
+		max(success = 0 AND mechanism != '` + MechanismAgent + `') AS build_failed,
 		max(success AND mechanism != '` + MechanismAgent + `') AS build_succeeded
 	FROM completed GROUP BY 1, 2, 3, 4),
 per_version AS (
@@ -199,7 +200,7 @@ per_version AS (
 	FROM completed GROUP BY 1, 2, 3),
 artifacts AS (
 	SELECT ecosystem, package, version, count(*) AS artifacts_attempted,
-		sum(succeeded) AS artifacts_succeeded, max(build_succeeded AND failed) AS any_flaky
+		sum(succeeded) AS artifacts_succeeded, max(build_succeeded AND build_failed) AS any_flaky
 	FROM by_artifact GROUP BY 1, 2, 3),
 first_success AS (
 	SELECT *, row_number() OVER (PARTITION BY ecosystem, package, version ORDER BY created ASC, run_id ASC) AS rn
@@ -633,12 +634,14 @@ func Tables() []docdb.TableDef {
 				{Name: "success", Type: "INTEGER", Stored: true,
 					Expr: "coalesce(" + docdb.Raw("$.Success") + " OR " + docdb.Raw("$.Status") + " = 'SUCCESS', 0)"},
 				// mechanism is how the strategy came to be: a definition
-				// alone is verbatim, inference alone inferred, both hinted.
+				// alone is verbatim, inference alone inferred, both hinted,
+				// and a promoted agent iteration is agent.
 				{Name: "mechanism", Type: "TEXT",
 					Expr: "CASE" +
 						" WHEN " + docdb.Raw("$.Provenance.definition") + " IS NOT NULL AND " + docdb.Raw("$.Provenance.inference") + " IS NOT NULL THEN 'hinted'" +
 						" WHEN " + docdb.Raw("$.Provenance.definition") + " IS NOT NULL THEN 'verbatim'" +
 						" WHEN " + docdb.Raw("$.Provenance.inference") + " IS NOT NULL THEN 'inferred'" +
+						" WHEN " + docdb.Raw("$.Provenance.agent") + " IS NOT NULL THEN '" + MechanismAgent + "'" +
 						" ELSE '' END"},
 				{Name: "message", Type: "TEXT", Expr: docdb.Raw("$.Message"), Stored: true},
 				{Name: "executor_version", Type: "TEXT", Expr: docdb.Raw("$.ExecutorVersion"), Stored: true},
