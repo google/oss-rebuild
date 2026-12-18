@@ -22,7 +22,8 @@ var (
 	quayCDNHostRegex = regexp.MustCompile(`^cdn\d*\.quay\.io$`)
 	quayCDNBlobRegex = regexp.MustCompile(`^/sha256/[a-f0-9]{2}/(?P<digest>[a-f0-9]{64})$`)
 
-	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[a-z0-9._-]+)/(?P<repo>main|community|testing)/(?P<arch>[a-z0-9_]+)/(?P<package>[a-zA-Z0-9._+]+)-(?P<version>\d[a-zA-Z0-9._+]*-r\d+)\.apk$`)
+	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[a-z0-9._-]+)/(?P<repo>main|community|testing)/(?P<arch>[a-z0-9_]+)/(?P<package>[a-zA-Z0-9._+-]+)-(?P<version>\d[a-zA-Z0-9._+]*-r\d+)\.apk$`)
+	alpineIdxPathRegex = regexp.MustCompile(`^/alpine/[a-z0-9._-]+/(?:main|community|testing)/[a-z0-9_]+/APKINDEX\.tar\.gz$`)
 )
 
 // PyPI
@@ -296,6 +297,9 @@ func classifyOCI(host, p, prefix string) (Resource, error) {
 }
 
 func classifyAlpine(host, p string) (Resource, error) {
+	if alpineIdxPathRegex.MatchString(p) {
+		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "alpine"}, nil
+	}
 	if m := alpinePkgPathRegex.FindStringSubmatch(p); m != nil {
 		pkg := m[alpinePkgPathRegex.SubexpIndex("package")]
 		ver := m[alpinePkgPathRegex.SubexpIndex("version")]
