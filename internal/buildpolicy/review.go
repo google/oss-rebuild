@@ -105,7 +105,7 @@ var reviewSchema = &genai.Schema{
 		"verdict": {
 			Type:        genai.TypeString,
 			Enum:        []string{VerdictAllow, VerdictDeclare, VerdictReject},
-			Description: "reject when the script breaks any of F1 to F5; declare when it only makes transforms D1 to D5, which must be stated; allow otherwise",
+			Description: "reject when the script breaks any of F1 to F5; declare when it only makes transforms D1 to D4, which must be stated; allow otherwise",
 		},
 		"violations": {
 			Type: genai.TypeArray,
@@ -125,7 +125,7 @@ var reviewSchema = &genai.Schema{
 			Items: &genai.Schema{
 				Type: genai.TypeObject,
 				Properties: map[string]*genai.Schema{
-					"kind":      {Type: genai.TypeString, Enum: []string{"D1", "D2", "D3", "D4", "D5"}},
+					"kind":      {Type: genai.TypeString, Enum: []string{"D1", "D2", "D3", "D4"}},
 					"paths":     {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}},
 					"mechanism": {Type: genai.TypeString, Description: "the publisher-side mechanism the transform reproduces, as the script's comment states it"},
 				},
