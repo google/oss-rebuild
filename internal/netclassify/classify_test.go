@@ -36,6 +36,11 @@ func TestClassifyURL(t *testing.T) {
 			url:     "https://registry-1.docker.io/v2/library/alpine/blobs/uploads",
 			wantErr: ErrSkipped,
 		},
+		{
+			name:    "CloudflareR2WildcardRejected",
+			url:     "https://docker-images-prod.deadbeef.r2.cloudflarestorage.com/registry-v2/docker/registry/v2/library/alpine/manifests/3.19",
+			wantErr: ErrUnclassified,
+		},
 
 		// git URL tests
 		{
