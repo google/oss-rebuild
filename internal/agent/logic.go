@@ -1352,33 +1352,22 @@ func (a *defaultAgent) Check(ctx context.Context, opts *ProposeOpts, proposal *s
 	return a.judgeProposal(ctx, opts, proposal)
 }
 
-// judgeProposal is the judgment Check makes of a strategy with agent-authored shell.
+// judgeProposal is the judgment Check makes of a strategy's rendered instructions.
 func (a *defaultAgent) judgeProposal(ctx context.Context, opts *ProposeOpts, proposal *schema.StrategyOneOf) (string, error) {
 	st, err := proposal.Strategy()
 	if err != nil {
 		return "", errors.Wrap(err, "reading proposal")
 	}
-	var ref, deps, build string
-	switch s := st.(type) {
-	case *rebuild.ManualStrategy:
-		ref = s.Ref
-		if inst, gerr := s.GenerateFor(a.t, a.buildEnv()); gerr == nil {
-			deps, build = strings.TrimSpace(inst.Source+"\n"+inst.Deps), inst.Build
-		} else {
-			deps, build = s.Deps, s.Build
+	inst, err := st.GenerateFor(a.t, a.buildEnv())
+	if err != nil {
+		ms, ok := st.(*rebuild.ManualStrategy)
+		if !ok {
+			return "", errors.Wrap(err, "rendering strategy")
 		}
-	case *rebuild.WorkflowStrategy:
-		ref = s.Ref
-		inst, gerr := s.GenerateFor(a.t, a.buildEnv())
-		if gerr != nil {
-			return "", errors.Wrap(gerr, "rendering workflow strategy")
-		}
-		deps, build = strings.TrimSpace(inst.Source+"\n"+inst.Deps), inst.Build
-	default:
-		return "", nil // typed strategies have no shell
+		inst = rebuild.Instructions{Location: ms.Location, Deps: ms.Deps, Build: ms.Build}
 	}
-	in := a.reviewInput(ref)
-	in.Deps, in.Build = deps, build
+	in := a.reviewInput(inst.Location.Ref)
+	in.Deps, in.Build = strings.TrimSpace(inst.Source+"\n"+inst.Deps), inst.Build
 	return a.judge(ctx, in, func(v *buildpolicy.Review) {
 		a.uploadRecord(ctx, opts, time.Now().UTC().Format(time.RFC3339Nano)+"-review.json", v)
 	})
