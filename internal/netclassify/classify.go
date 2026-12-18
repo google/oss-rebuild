@@ -55,14 +55,6 @@ var (
 	cratesFileRegex = regexp.MustCompile(`^https?://crates\.io/api/v1/crates/([^/]+)/([^/]+)/download$`)
 )
 
-// GCS
-var (
-	// https://cloud.google.com/storage/docs/json_api
-	gcsJSONRegex = regexp.MustCompile(`^https://storage.googleapis.com/(download/)?storage/v\w+/b/(?P<bucket>[^/]+)/o/(?P<object>.+)$`)
-	// https://cloud.google.com/storage/docs/xml-api
-	gcsXMLRegex = regexp.MustCompile(`^https://(?P<bucket>[^.]+).storage.googleapis.com/(?P<object>.+)$`)
-)
-
 // git
 var (
 	// gitHosts contains regexp patterns for known Git hosts
@@ -120,10 +112,6 @@ func ClassifyURL(rawURL string) (string, error) {
 		return "", ErrSkipped
 	} else if mavenRegex.MatchString(rawURL) {
 		return classifyMavenURL(rawURL)
-	} else if gcsJSONRegex.MatchString(rawURL) {
-		return classifyGCSURL(rawURL, gcsJSONRegex)
-	} else if gcsXMLRegex.MatchString(rawURL) {
-		return classifyGCSURL(rawURL, gcsXMLRegex)
 	} else if debMetadataRegex.MatchString(rawURL) {
 		return "", ErrSkipped
 	} else if debPoolRegex.MatchString(rawURL) {
@@ -306,10 +294,4 @@ func classifyDebURL(rawURL string) (string, error) {
 	}
 
 	return "", ErrUnclassified
-}
-
-func classifyGCSURL(rawURL string, pattern *regexp.Regexp) (string, error) {
-	matches := pattern.FindStringSubmatch(rawURL)
-	bucket, object := matches[pattern.SubexpIndex("bucket")], matches[pattern.SubexpIndex("object")]
-	return fmt.Sprintf("pkg:generic/gcs/%s/%s", bucket, object), nil
 }
