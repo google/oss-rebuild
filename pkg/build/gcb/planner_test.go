@@ -1076,6 +1076,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
 						iptables -P OUTPUT DROP
+						iptables -P FORWARD DROP
 						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
 						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
@@ -1085,6 +1086,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -A OUTPUT -j REJECT
 						if ip6tables -L OUTPUT >/dev/null 2>&1; then
 							ip6tables -P OUTPUT DROP
+							ip6tables -P FORWARD DROP
 							ip6tables -A OUTPUT -o lo -j ACCEPT
 							ip6tables -A OUTPUT -j REJECT
 						fi
@@ -1106,7 +1108,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker cp /Dockerfile build:/Dockerfile
 					docker exec build /bin/sh -euxc '
 						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt
-						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
+						printf "[dns]\nnameservers = [\"%s\"]\n[worker.oci]\nnetworkMode = \"host\"\n" '$proxyIP' > /buildkitd.toml
 						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --load --tag=img -
 						docker run --name=container img
@@ -1186,6 +1188,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -t nat -A OUTPUT -p tcp --dport 80 -j DNAT --to-destination '$proxyIP':3128
 						iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination '$proxyIP':3129
 						iptables -P OUTPUT DROP
+						iptables -P FORWARD DROP
 						iptables -A OUTPUT -d 127.0.0.11 -j REJECT
 						iptables -A OUTPUT -o lo -j ACCEPT
 						iptables -A OUTPUT -p tcp -d '$proxyIP' --dport 3128 -j ACCEPT
@@ -1195,6 +1198,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 						iptables -A OUTPUT -j REJECT
 						if ip6tables -L OUTPUT >/dev/null 2>&1; then
 							ip6tables -P OUTPUT DROP
+							ip6tables -P FORWARD DROP
 							ip6tables -A OUTPUT -o lo -j ACCEPT
 							ip6tables -A OUTPUT -j REJECT
 						fi
@@ -1205,7 +1209,7 @@ func TestGCBPlannerBuildScriptWithSysgraph(t *testing.T) {
 					docker cp /Dockerfile build:/Dockerfile
 					docker exec build /bin/sh -euxc '
 						export DOCKER_HOST=unix:///workspace/proxy_sock/docker.sock PROXYCERT=/usr/local/share/ca-certificates/proxy.crt HEADER
-						printf "[dns]\nnameservers = [\"%s\"]\n" '$proxyIP' > /buildkitd.toml
+						printf "[dns]\nnameservers = [\"%s\"]\n[worker.oci]\nnetworkMode = \"host\"\n" '$proxyIP' > /buildkitd.toml
 						docker buildx create --name proxied --bootstrap --driver docker-container --driver-opt network=container:build --buildkitd-config /buildkitd.toml
 						cat /Dockerfile | docker buildx build --builder proxied --build-context certs=/var/cache/proxy --secret id=PROXYCERT --secret id=auth_header,env=HEADER --load --tag=img -
 						docker run --name=container img
