@@ -42,6 +42,11 @@ func TestVerifyNetlog(t *testing.T) {
 			loc:    npmLoc,
 			act: netlog.NetworkActivityLog{
 				HTTPRequests: baseGit,
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "github.com.", Type: "A"},
+					{Name: "storage.googleapis.com.", Type: "A"},
+					{Name: "registry.npmjs.org.", Type: "AAAA"},
+				},
 			},
 			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
 			wantApproved: true,
@@ -163,6 +168,113 @@ func TestVerifyNetlog(t *testing.T) {
 			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
 			wantApproved: false,
 			wantReasons:  []string{"missing_source_git_fetch"},
+		},
+		{
+			name:   "DisallowedDNSQueryDenied",
+			target: npmTarget,
+			loc:    npmLoc,
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: baseGit,
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "payload.evil.example.", Type: "TXT"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: false,
+			wantReasons:  []string{"dns_qtype:TXT:payload.evil.example", "dns_unseen_host:payload.evil.example"},
+		},
+		{
+			name:   "DNSLocalPTRAndStaticRegistryHostAllowed",
+			target: npmTarget,
+			loc:    npmLoc,
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: []netlog.HTTPRequestLog{
+					{Method: http.MethodPost, Scheme: "https", Host: "github.com", Path: "/babel/babel/git-upload-pack"},
+				},
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "github.com.", Type: "A"},
+					{Name: "registry.npmjs.org.", Type: "AAAA"},
+					{Name: "_rubygems._tcp.localhost", Type: "SRV"},
+					{Name: "3.0.18.172.in-addr.arpa.", Type: "PTR"},
+					{Name: "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa.", Type: "PTR"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: true,
+		},
+		{
+			name:   "DNSDebianSRVAndFastlyAllowedWhenDebianAccessed",
+			target: rebuild.Target{Ecosystem: rebuild.RubyGems, Package: "ffi", Version: "1.17.4", Artifact: "ffi-1.17.4.gem"},
+			loc:    rebuild.Location{Repo: "https://github.com/ffi/ffi", Ref: testCommit},
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: []netlog.HTTPRequestLog{
+					{Method: http.MethodPost, Scheme: "https", Host: "github.com", Path: "/ffi/ffi/git-upload-pack"},
+					{Method: http.MethodGet, Scheme: "http", Host: "deb.debian.org", Path: "/debian/dists/bookworm/InRelease"},
+				},
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "github.com.", Type: "A"},
+					{Name: "_http._tcp.deb.debian.org.", Type: "SRV"},
+					{Name: "debian.map.fastlydns.net.", Type: "A"},
+					{Name: "_rubygems._tcp.rubygems.org.", Type: "SRV"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: true,
+		},
+		{
+			name:   "DNSExemptionsEnforceScopeAndQType",
+			target: npmTarget,
+			loc:    npmLoc,
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: baseGit,
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "_http._tcp.deb.debian.org.", Type: "SRV"},
+					{Name: "_rubygems._tcp.rubygems.org.", Type: "SRV"},
+					{Name: "debian.map.fastlydns.net.", Type: "A"},
+					{Name: "registry.npmjs.org.", Type: "TXT"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: false,
+			wantReasons: []string{
+				"dns_qtype:SRV:_http._tcp.deb.debian.org",
+				"dns_unseen_host:_http._tcp.deb.debian.org",
+				"dns_qtype:SRV:_rubygems._tcp.rubygems.org",
+				"dns_unseen_host:_rubygems._tcp.rubygems.org",
+				"dns_unseen_host:debian.map.fastlydns.net",
+				"dns_qtype:TXT:registry.npmjs.org",
+			},
+		},
+		{
+			name:   "DNSUnseenRegistryDenied",
+			target: pypiTarget,
+			loc:    pypiLoc,
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: []netlog.HTTPRequestLog{
+					{Method: http.MethodPost, Scheme: "https", Host: "github.com", Path: "/org/my-pkg/git-upload-pack"},
+				},
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "pypi.org", Type: "A"},
+					{Name: "registry.npmjs.org", Type: "A"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: false,
+			wantReasons:  []string{"dns_unseen_host:pypi.org", "dns_unseen_host:registry.npmjs.org"},
+		},
+		{
+			name:   "DNSNonArpaPTRDenied",
+			target: npmTarget,
+			loc:    npmLoc,
+			act: netlog.NetworkActivityLog{
+				HTTPRequests: baseGit,
+				DNSRequests: []netlog.DNSRequestLog{
+					{Name: "evil.example.", Type: "PTR"},
+				},
+			},
+			opts:         NetlogOptions{PrebuildBucket: "my-bootstrap"},
+			wantApproved: false,
+			wantReasons:  []string{"dns_qtype:PTR:evil.example", "dns_unseen_host:evil.example"},
 		},
 		{
 			name:   "DisallowedMethodsDenied",
