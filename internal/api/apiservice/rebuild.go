@@ -18,9 +18,11 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/google/oss-rebuild/internal/api/inferenceservice"
+	"github.com/google/oss-rebuild/internal/buildcheck"
 	"github.com/google/oss-rebuild/internal/cache"
 	"github.com/google/oss-rebuild/internal/db"
 	"github.com/google/oss-rebuild/internal/gitx"
+	"github.com/google/oss-rebuild/internal/httpegress"
 	"github.com/google/oss-rebuild/internal/httpx"
 	"github.com/google/oss-rebuild/internal/verifier"
 	"github.com/google/oss-rebuild/pkg/act/api"
@@ -43,6 +45,8 @@ import (
 type RebuildPackageDeps struct {
 	HTTPClient                 httpx.BasicClient
 	Attempts                   db.Attempts
+	Sessions                   db.Sessions
+	Iterations                 db.Iterations
 	Signer                     *dsse.EnvelopeSigner
 	Verifier                   *dsse.EnvelopeVerifier
 	Executor                   build.Executor
@@ -74,14 +78,16 @@ type resolution struct {
 	Strategy  rebuild.Strategy
 	Entry     *repoEntry           // consulted build def entry, nil when no repo was used
 	Inference *schema.InferenceRun // set iff inference ran
+	Agent     *schema.AgentRun     // set iff promoted from an agent iteration
 	InferTime time.Duration        // duration of the inference call, zero when inference didn't run
 }
 
 // Provenance derives the strategy provenance from the resolution's inputs.
 // - Definition when the entry contributed a strategy or hint
-// - Inference when inference ran.
+// - Inference when inference ran
+// - Agent when promoted from an approved agent iteration.
 func (r *resolution) Provenance() *schema.StrategyProvenance {
-	p := &schema.StrategyProvenance{Inference: r.Inference}
+	p := &schema.StrategyProvenance{Inference: r.Inference, Agent: r.Agent}
 	if r.Entry != nil && r.Entry.BuildDefinition.StrategyOneOf != nil {
 		p.Definition = &schema.SourceLocation{
 			Repository: r.Entry.BuildDefLoc.Repo,
@@ -90,6 +96,49 @@ func (r *resolution) Provenance() *schema.StrategyProvenance {
 		}
 	}
 	return p
+}
+
+// getAgentStrategy loads a server-approved agent iteration for promotion.
+func getAgentStrategy(ctx context.Context, deps *RebuildPackageDeps, t rebuild.Target, sessionID, iterID string) (*resolution, error) {
+	if deps.Sessions == nil || deps.Iterations == nil {
+		return nil, api.AsStatus(codes.FailedPrecondition, errors.New("agent promotion stores are not configured"))
+	}
+	session, err := deps.Sessions.Get(ctx, sessionID)
+	if err != nil {
+		return nil, errors.Wrap(err, "loading agent session")
+	}
+	if session.Target != t {
+		return nil, api.AsStatus(codes.InvalidArgument, errors.New("agent session target mismatch"))
+	}
+	iter, err := deps.Iterations.Get(ctx, db.IterationKey{SessionID: sessionID, ID: iterID})
+	if err != nil {
+		return nil, errors.Wrap(err, "loading agent iteration")
+	}
+	if iter.Status != schema.AgentIterationStatusSuccess || iter.Strategy == nil {
+		return nil, api.AsStatus(codes.FailedPrecondition, errors.New("agent iteration is not a successful build"))
+	}
+	if iter.PolicyResult == nil || iter.PolicyResult.Status != schema.PolicyStatusApproved {
+		return nil, api.AsStatus(codes.FailedPrecondition, errors.New("agent iteration is not approved for promotion"))
+	}
+	strategy, err := iter.Strategy.Strategy()
+	if err != nil {
+		return nil, errors.Wrap(err, "parsing agent strategy")
+	}
+	inst, err := strategy.GenerateFor(t, rebuild.BuildEnv{TimewarpHost: "localhost:8080"})
+	if err != nil {
+		return nil, errors.Wrap(err, "rendering agent strategy")
+	}
+	if inst.Requires.Privileged {
+		return nil, api.AsStatus(codes.FailedPrecondition, errors.New("agent promotion held: privileged_build"))
+	}
+	return &resolution{
+		Strategy: strategy,
+		Agent: &schema.AgentRun{
+			SessionID:   sessionID,
+			IterationID: iterID,
+			Version:     iter.AgentVersion,
+		},
+	}, nil
 }
 
 // getStrategy determines which strategy we should execute. If a build def repo was used, that data will be included as repoEntry.
@@ -193,7 +242,14 @@ func withVersion(infer api.StubFn[schema.InferenceRequest, schema.StrategyOneOf]
 	}
 }
 
-func buildAndAttest(ctx context.Context, deps *RebuildPackageDeps, mux rebuild.RegistryMux, a verifier.Attestor, t rebuild.Target, strategy rebuild.Strategy, entry *repoEntry, sizeHint schema.SizeHint, useProxy bool, useSyscallMonitor bool, timeout time.Duration, mode schema.OverwriteMode) (timings *rebuild.BuildTimings, err error) {
+func buildAndAttest(ctx context.Context, deps *RebuildPackageDeps, mux rebuild.RegistryMux, a verifier.Attestor, t rebuild.Target, strategy rebuild.Strategy, entry *repoEntry, agent *schema.AgentRun, sizeHint schema.SizeHint, useProxy bool, useSyscallMonitor bool, timeout time.Duration, mode schema.OverwriteMode) (timings *rebuild.BuildTimings, err error) {
+	var probeClient httpx.BasicClient
+	if agent != nil {
+		probeClient, err = httpegress.WithoutRedirects(deps.HTTPClient)
+		if err != nil {
+			return timings, api.AsStatus(codes.FailedPrecondition, errors.Wrap(err, "making probe client"))
+		}
+	}
 	debugStore, err := deps.DebugStoreBuilder(ctx)
 	if err != nil {
 		return timings, errors.Wrap(err, "creating debug store")
@@ -272,6 +328,9 @@ func buildAndAttest(ctx context.Context, deps *RebuildPackageDeps, mux rebuild.R
 		for _, a := range []rebuild.AssetType{rebuild.DockerfileAsset, rebuild.BuildInfoAsset} {
 			rebuild.AssetCopy(ctx, debugStore, deps.LocalMetadataStore, a.For(t))
 		}
+		if useProxy {
+			rebuild.AssetCopy(ctx, debugStore, remoteMetadata, rebuild.ProxyNetlogAsset.For(t))
+		}
 	}()
 	result, err := h.Wait(ctx)
 	if err != nil {
@@ -296,12 +355,26 @@ func buildAndAttest(ctx context.Context, deps *RebuildPackageDeps, mux rebuild.R
 	if !exactMatch && !stabilizedMatch {
 		return timings, api.AsStatus(codes.FailedPrecondition, errors.New("rebuild content mismatch"))
 	}
+	var agentRunID string
+	if agent != nil {
+		check := buildcheck.Evaluate(ctx, t, strategy, buildcheck.EvaluateDeps{
+			Store:          remoteMetadata,
+			Rebuilder:      rebuilder,
+			Mux:            mux,
+			PrebuildBucket: deps.PrebuildConfig.Bucket,
+			HTTPClient:     probeClient,
+		})
+		if check.Status != schema.PolicyStatusApproved {
+			return timings, api.AsStatus(codes.FailedPrecondition, errors.Errorf("agent promotion held: %s", strings.Join(check.Reasons, ", ")))
+		}
+		agentRunID = agent.SessionID
+	}
 	if u, err := url.Parse(deps.ServiceRepo.Repo); err != nil {
 		return timings, errors.Wrap(err, "bad ServiceRepo URL")
 	} else if (u.Scheme == "file" || u.Scheme == "") && !deps.PublishForLocalServiceRepo {
 		return timings, errors.New("disallowed file:// ServiceRepo URL")
 	}
-	eqStmt, buildStmt, err := verifier.CreateAttestations(ctx, t, buildDef, strategy, obID, rb, up, deps.LocalMetadataStore, deps.ServiceRepo, deps.PrebuildRepo, buildDefRepo, deps.PrebuildConfig, mode)
+	eqStmt, buildStmt, err := verifier.CreateAttestations(ctx, t, buildDef, strategy, obID, rb, up, deps.LocalMetadataStore, deps.ServiceRepo, deps.PrebuildRepo, buildDefRepo, deps.PrebuildConfig, mode, agentRunID)
 	if err != nil {
 		return timings, errors.Wrap(err, "creating attestations")
 	}
@@ -388,16 +461,29 @@ func rebuildPackage(ctx context.Context, req schema.RebuildPackageRequest, deps 
 		// NOTE: This ensures racing rebuilds won't result in multiple attestations being written.
 		a.AllowOverwrite = false
 	}
-	res, err := getStrategy(ctx, deps, t, req.UseRepoDefinition, req.SizeHint)
-	if err != nil {
-		v.Message = errors.Wrap(err, "getting strategy").Error()
-		return &v, nil
+	var res *resolution
+	useProxy := req.UseNetworkProxy
+	if req.AgentSessionID != "" && req.AgentIterationID != "" {
+		var err error
+		res, err = getAgentStrategy(ctx, deps, t, req.AgentSessionID, req.AgentIterationID)
+		if err != nil {
+			v.Message = errors.Wrap(err, "getting agent strategy").Error()
+			return &v, nil
+		}
+		useProxy = true
+	} else {
+		var err error
+		res, err = getStrategy(ctx, deps, t, req.UseRepoDefinition, req.SizeHint)
+		if err != nil {
+			v.Message = errors.Wrap(err, "getting strategy").Error()
+			return &v, nil
+		}
 	}
 	v.Provenance = res.Provenance()
 	if res.Strategy != nil {
 		v.StrategyOneof = schema.NewStrategyOneOf(res.Strategy)
 	}
-	timings, err := buildAndAttest(ctx, deps, mux, a, t, res.Strategy, res.Entry, req.SizeHint, req.UseNetworkProxy, req.UseSyscallMonitor, req.BuildTimeout, req.OverwriteMode)
+	timings, err := buildAndAttest(ctx, deps, mux, a, t, res.Strategy, res.Entry, res.Agent, req.SizeHint, useProxy, req.UseSyscallMonitor, req.BuildTimeout, req.OverwriteMode)
 	v.Timings = rebuild.Timings{Build: timings}
 	if res.Inference != nil {
 		v.Timings.Infer = &res.InferTime

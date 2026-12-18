@@ -39,6 +39,8 @@ func MakeRebuildPackageDeps(ctx context.Context, cfg *schema.RebuildDepsConfig, 
 		return nil, errors.Wrap(err, "creating firestore client")
 	}
 	d.Attempts = db.NewFirestoreAttempts(firestoreClient)
+	d.Sessions = db.NewFirestoreSessions(firestoreClient)
+	d.Iterations = db.NewFirestoreIterations(firestoreClient)
 	kc, err := kms.NewKeyManagementClient(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "creating KMS client")

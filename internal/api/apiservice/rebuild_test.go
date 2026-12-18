@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -27,8 +29,11 @@ import (
 	"github.com/google/oss-rebuild/internal/db"
 	"github.com/google/oss-rebuild/internal/gitx/gitxtest"
 	"github.com/google/oss-rebuild/internal/httpx/httpxtest"
+	"github.com/google/oss-rebuild/internal/verifier"
 	"github.com/google/oss-rebuild/pkg/archive"
 	"github.com/google/oss-rebuild/pkg/archive/archivetest"
+	"github.com/google/oss-rebuild/pkg/attestation"
+	"github.com/google/oss-rebuild/pkg/build"
 	buildgcb "github.com/google/oss-rebuild/pkg/build/gcb"
 	"github.com/google/oss-rebuild/pkg/builddef"
 	"github.com/google/oss-rebuild/pkg/gcb"
@@ -36,6 +41,7 @@ import (
 	"github.com/google/oss-rebuild/pkg/rebuild/cratesio"
 	"github.com/google/oss-rebuild/pkg/rebuild/debian"
 	"github.com/google/oss-rebuild/pkg/rebuild/maven"
+	"github.com/google/oss-rebuild/pkg/rebuild/meta"
 	"github.com/google/oss-rebuild/pkg/rebuild/npm"
 	"github.com/google/oss-rebuild/pkg/rebuild/pypi"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
@@ -43,6 +49,8 @@ import (
 	"github.com/google/oss-rebuild/pkg/stabilize"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"google.golang.org/api/cloudbuild/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 )
 
@@ -862,6 +870,263 @@ func TestAttemptCosts(t *testing.T) {
 		})
 	}
 }
+
+func TestGetAgentStrategy(t *testing.T) {
+	ctx := context.Background()
+	target := rebuild.Target{Ecosystem: rebuild.NPM, Package: "lodash", Version: "4.17.21", Artifact: "lodash-4.17.21.tgz"}
+	validStrat := new(schema.NewStrategyOneOf(&npm.NPMPackBuild{
+		Location:   rebuild.Location{Repo: "https://github.com/lodash/lodash", Ref: "0123456789abcdef0123456789abcdef01234567"},
+		NPMVersion: "10.0.0",
+	}))
+	privStrat := new(schema.NewStrategyOneOf(&rebuild.ManualStrategy{
+		Location: rebuild.Location{Repo: "https://github.com/lodash/lodash", Ref: "0123456789abcdef0123456789abcdef01234567"},
+		Requires: rebuild.RequiredEnv{Privileged: true},
+		Build:    "npm pack",
+	}))
+	for _, tc := range []struct {
+		name    string
+		session schema.AgentSession
+		iter    schema.AgentIteration
+		wantErr string
+	}{
+		{
+			name:    "ApprovedIterationAccepted",
+			session: schema.AgentSession{ID: "s1", Target: target},
+			iter: schema.AgentIteration{
+				ID:           "it1",
+				SessionID:    "s1",
+				Status:       schema.AgentIterationStatusSuccess,
+				Strategy:     validStrat,
+				PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+				AgentVersion: "v0.0.0-20260101000000-0123456789ab",
+			},
+		},
+		{
+			name:    "HeldIterationRejected",
+			session: schema.AgentSession{ID: "s1", Target: target},
+			iter: schema.AgentIteration{
+				ID:           "it1",
+				SessionID:    "s1",
+				Status:       schema.AgentIterationStatusSuccess,
+				Strategy:     validStrat,
+				PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusHeld},
+			},
+			wantErr: "not approved for promotion",
+		},
+		{
+			name:    "PrivilegedStrategyRejected",
+			session: schema.AgentSession{ID: "s1", Target: target},
+			iter: schema.AgentIteration{
+				ID:           "it1",
+				SessionID:    "s1",
+				Status:       schema.AgentIterationStatusSuccess,
+				Strategy:     privStrat,
+				PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+			},
+			wantErr: "privileged_build",
+		},
+		{
+			name:    "TargetMismatchRejected",
+			session: schema.AgentSession{ID: "s1", Target: rebuild.Target{Ecosystem: rebuild.NPM, Package: "other", Version: "1.0.0", Artifact: "other-1.0.0.tgz"}},
+			iter: schema.AgentIteration{
+				ID:           "it1",
+				SessionID:    "s1",
+				Status:       schema.AgentIterationStatusSuccess,
+				Strategy:     validStrat,
+				PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+			},
+			wantErr: "target mismatch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := db.NewMemorySessions()
+			iterations := db.NewMemoryIterations()
+			must1(sessions.Insert(ctx, tc.session))
+			must1(iterations.Insert(ctx, tc.iter))
+			res, err := getAgentStrategy(ctx, &RebuildPackageDeps{Sessions: sessions, Iterations: iterations}, target, tc.session.ID, tc.iter.ID)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if res == nil || res.Strategy == nil {
+				t.Fatalf("unexpected result: res=%+v", res)
+			}
+			wantAgent := &schema.AgentRun{SessionID: "s1", IterationID: "it1", Version: "v0.0.0-20260101000000-0123456789ab"}
+			if diff := cmp.Diff(wantAgent, res.Agent); diff != "" {
+				t.Errorf("res.Agent diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBuildAndAttestRequiresHTTPClient(t *testing.T) {
+	_, err := buildAndAttest(context.Background(), &RebuildPackageDeps{}, rebuild.RegistryMux{}, verifier.Attestor{}, rebuild.Target{}, nil, nil, &schema.AgentRun{SessionID: "s1"}, schema.UnspecifiedSize, true, false, 0, "")
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("err = %v, want FailedPrecondition", err)
+	}
+}
+
+type fakeBuildExecutor struct {
+	build.Executor
+	start func(context.Context, rebuild.Input, build.Options) (build.Handle, error)
+}
+
+func (f fakeBuildExecutor) Start(ctx context.Context, in rebuild.Input, opts build.Options) (build.Handle, error) {
+	return f.start(ctx, in, opts)
+}
+
+type fakeBuildHandle struct{ build.Handle }
+
+func (fakeBuildHandle) Wait(context.Context) (build.Result, error) { return build.Result{}, nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRebuildPackageAgentPromotion(t *testing.T) {
+	target := rebuild.Target{Ecosystem: rebuild.NPM, Package: "pkg", Version: "1.0.0", Artifact: "pkg-1.0.0.tgz"}
+	tgz := must(archivetest.TgzFile([]archive.TarEntry{{Header: &tar.Header{Name: "package/index.js", Size: 1, Mode: 0o644}, Body: []byte("a")}})).Bytes()
+	const (
+		tarballURL = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"
+		metaJSON   = `{"name":"pkg","version":"1.0.0","dist":{"tarball":"` + tarballURL + `"},"repository":{"type":"git","url":"https://github.com/org/pkg"}}`
+		goodNetlog = `{"HTTPRequests":[{"Method":"POST","Scheme":"https","Host":"github.com","Path":"/org/pkg/git-upload-pack"}]}`
+		heldNetlog = `{"HTTPRequests":[{"Method":"GET","Scheme":"https","Host":"registry.npmjs.org","Path":"/lodash/-/lodash-4.17.21.tgz"}]}`
+	)
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://registry.npmjs.org/pkg/1.0.0":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(metaJSON)), Header: http.Header{}}, nil
+		case tarballURL:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(tgz)), Header: http.Header{}}, nil
+		default:
+			return nil, errors.New("unexpected request: " + r.URL.String())
+		}
+	})}
+	strat := &rebuild.ManualStrategy{
+		Location: rebuild.Location{Repo: "https://github.com/org/pkg", Ref: "0123456789abcdef0123456789abcdef01234567"},
+		Build:    "npm pack",
+	}
+	writeAsset := func(ctx context.Context, store rebuild.AssetStore, a rebuild.Asset, data []byte) {
+		w := must(store.Writer(ctx, a))
+		must(w.Write(data))
+		must1(w.Close())
+	}
+	newDeps := func(ctx context.Context, netlogJSON string) (*RebuildPackageDeps, rebuild.AssetStore, *build.Options) {
+		debugStore := rebuild.NewFilesystemAssetStore(memfs.New())
+		remoteStore := rebuild.NewFilesystemAssetStore(memfs.New())
+		localStore := rebuild.NewFilesystemAssetStore(memfs.New())
+		sessions := db.NewMemorySessions()
+		iterations := db.NewMemoryIterations()
+		must1(sessions.Insert(ctx, schema.AgentSession{ID: "s1", Target: target}))
+		must1(iterations.Insert(ctx, schema.AgentIteration{
+			ID:           "it1",
+			SessionID:    "s1",
+			Status:       schema.AgentIterationStatusSuccess,
+			Strategy:     new(schema.NewStrategyOneOf(strat)),
+			PolicyResult: &schema.PolicyResult{Status: schema.PolicyStatusApproved},
+			AgentVersion: "v1",
+		}))
+		var gotOpts build.Options
+		deps := &RebuildPackageDeps{
+			HTTPClient:                 httpClient,
+			Sessions:                   sessions,
+			Iterations:                 iterations,
+			Signer:                     must(dsse.NewEnvelopeSigner(&FakeSigner{})),
+			AttestationStore:           rebuild.NewFilesystemAssetStore(memfs.New()),
+			LocalMetadataStore:         localStore,
+			DebugStoreBuilder:          func(context.Context) (rebuild.AssetStore, error) { return debugStore, nil },
+			RemoteMetadataStoreBuilder: func(context.Context, string) (rebuild.LocatableAssetStore, error) { return remoteStore, nil },
+			PrebuildConfig:             rebuild.PrebuildConfig{Bucket: "prebuild"},
+			ServiceRepo:                rebuild.Location{Repo: "https://github.com/google/oss-rebuild", Ref: "main"},
+			Executor: fakeBuildExecutor{start: func(ctx context.Context, _ rebuild.Input, opts build.Options) (build.Handle, error) {
+				gotOpts = opts
+				writeAsset(ctx, remoteStore, rebuild.RebuildAsset.For(target), tgz)
+				writeAsset(ctx, remoteStore, rebuild.ProxyNetlogAsset.For(target), []byte(netlogJSON))
+				writeAsset(ctx, localStore, rebuild.DockerfileAsset.For(target), []byte("FROM alpine:latest\n"))
+				writeAsset(ctx, localStore, rebuild.BuildInfoAsset.For(target), must(json.Marshal(rebuild.BuildInfo{Target: target, BuildID: "b1"})))
+				return fakeBuildHandle{}, nil
+			}},
+		}
+		return deps, debugStore, &gotOpts
+	}
+	assertNetlogCopied := func(t *testing.T, debugStore rebuild.AssetStore, want string) {
+		t.Helper()
+		r, err := debugStore.Reader(t.Context(), rebuild.ProxyNetlogAsset.For(target))
+		if err != nil {
+			t.Fatalf("reading debug netlog: %v", err)
+		}
+		defer r.Close()
+		if got := string(must(io.ReadAll(r))); got != want {
+			t.Errorf("debug netlog = %q, want %q", got, want)
+		}
+	}
+	t.Run("Approved", func(t *testing.T) {
+		ctx := t.Context()
+		deps, debugStore, gotOpts := newDeps(ctx, goodNetlog)
+		v, err := rebuildPackage(ctx, schema.RebuildPackageRequest{
+			Ecosystem:        target.Ecosystem,
+			Package:          target.Package,
+			Version:          target.Version,
+			Artifact:         target.Artifact,
+			UseNetworkProxy:  false,
+			AgentSessionID:   "s1",
+			AgentIterationID: "it1",
+		}, deps)
+		if err != nil || v.Message != "" {
+			t.Fatalf("rebuildPackage() = (%+v, %v), want empty message and nil error", v, err)
+		}
+		if !gotOpts.UseNetworkProxy {
+			t.Error("UseNetworkProxy = false, want true")
+		}
+		wantAgent := &schema.AgentRun{SessionID: "s1", IterationID: "it1", Version: "v1"}
+		if v.Provenance == nil {
+			t.Fatal("Provenance = nil, want Agent set")
+		}
+		if diff := cmp.Diff(wantAgent, v.Provenance.Agent); diff != "" {
+			t.Errorf("Provenance.Agent diff (-want +got):\n%s", diff)
+		}
+		assertNetlogCopied(t, debugStore, goodNetlog)
+		bundle := must(deps.AttestationStore.Reader(ctx, rebuild.AttestationBundleAsset.For(target)))
+		defer bundle.Close()
+		var gotRunID string
+		for _, env := range mustJSONL[dsse.Envelope](bundle) {
+			var stmt struct {
+				Predicate struct {
+					BuildDefinition struct {
+						BuildType          string                    `json:"buildType"`
+						ExternalParameters attestation.RebuildParams `json:"externalParameters"`
+					} `json:"buildDefinition"`
+				} `json:"predicate"`
+			}
+			must1(json.Unmarshal(must(env.DecodeB64Payload()), &stmt))
+			if stmt.Predicate.BuildDefinition.BuildType == attestation.BuildTypeRebuildV01 {
+				gotRunID = stmt.Predicate.BuildDefinition.ExternalParameters.AgentRunID
+			}
+		}
+		if gotRunID != "s1" {
+			t.Errorf("attestation agentRunId = %q, want %q", gotRunID, "s1")
+		}
+	})
+	t.Run("Held", func(t *testing.T) {
+		ctx := context.WithValue(t.Context(), rebuild.HTTPBasicClientID, httpClient)
+		deps, debugStore, _ := newDeps(ctx, heldNetlog)
+		a := verifier.Attestor{Store: deps.AttestationStore, Signer: verifier.InTotoEnvelopeSigner{EnvelopeSigner: deps.Signer}}
+		_, err := buildAndAttest(ctx, deps, meta.NewRegistryMux(httpClient), a, target, strat, nil, &schema.AgentRun{SessionID: "s1", IterationID: "it1"}, schema.UnspecifiedSize, true, false, 0, "")
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "agent promotion held:") {
+			t.Fatalf("buildAndAttest() err = %v, want FailedPrecondition with agent promotion held", err)
+		}
+		assertNetlogCopied(t, debugStore, heldNetlog)
+		if _, err := deps.AttestationStore.Reader(ctx, rebuild.AttestationBundleAsset.For(target)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("AttestationStore.Reader() err = %v, want ErrNotExist", err)
+		}
+	})
+}
+
 func mustJSON[T any](r io.Reader) T {
 	var t T
 	must1(json.NewDecoder(r).Decode(&t))
