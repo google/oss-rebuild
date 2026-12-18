@@ -156,7 +156,7 @@ func ClassifyRequest(scheme, host, rawPath string) (Resource, error) {
 		return classifyDeb(host, p, "debian", "/debian/", "/debian-security/")
 	case "security.debian.org":
 		return classifyDeb(host, p, "debian", "/debian-security/")
-	case "archive.ubuntu.com":
+	case "archive.ubuntu.com", "security.ubuntu.com":
 		return classifyDeb(host, p, "ubuntu", "/ubuntu/")
 	case "github.com":
 		return classifyGitHub(host, p)
