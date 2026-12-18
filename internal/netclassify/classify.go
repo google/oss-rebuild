@@ -16,34 +16,44 @@ import (
 // OCI
 var (
 	// Standard OCI API
-	ociManifestRegex = regexp.MustCompile(`/v2/(?P<image>(?:\w+/)?[^/]+)/manifests/(?P<id>[^/]+)$`)
-	ociBlobRegex     = regexp.MustCompile(`/v2/(?P<image>(?:\w+/)?[^/]+)/blobs/(?P<id>[^:]+:[a-f0-9]+)`)
+	ociManifestRegex = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9_]+/)?[a-zA-Z0-9._-]+)/manifests/(?P<id>[a-zA-Z0-9._:-]+)$`)
+	ociBlobRegex     = regexp.MustCompile(`^/v2/(?P<image>(?:[a-zA-Z0-9_]+/)?[a-zA-Z0-9._-]+)/blobs/(?P<id>[a-z0-9]+:[a-f0-9]+)$`)
 
-	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[^/]+)/(?P<repo>main|community|testing)/(?P<arch>[^/]+)/(?P<package>[^-]+)-(?P<version>[^-]+-r\d+)\.apk$`)
+	alpinePkgPathRegex = regexp.MustCompile(`^/alpine/(?P<tree>[a-z0-9._-]+)/(?P<repo>main|community|testing)/(?P<arch>[a-z0-9_]+)/(?P<package>[a-zA-Z0-9._+]+)-(?P<version>\d[a-zA-Z0-9._+]*-r\d+)\.apk$`)
 )
 
 // PyPI
 var (
-	pypiFilePathRegex = regexp.MustCompile(`^/packages/\w{2}/\w{2}/\w{60}/(?P<file>[^/]+)$`)
+	pypiPkgRegex      = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+	pypiFilePathRegex = regexp.MustCompile(`^/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/(?P<file>[A-Za-z0-9._+-]+)$`)
 	// https://peps.python.org/pep-0491/#file-name-convention
-	pythonWheelRegex = regexp.MustCompile(`^(?P<package>[\w\.]+)-(?P<version>[^-]+?)(-(?P<build>[^-]+?))?-(?P<python>[^-]+)-(?P<abi>[^-]+)-(?P<platform>[^-]+)\.whl$`)
+	pythonWheelRegex = regexp.MustCompile(`^(?P<package>[A-Za-z0-9_.]+)-(?P<version>[A-Za-z0-9_.+]+)(?:-(?P<build>[0-9][A-Za-z0-9_.]*))?-(?P<python>[A-Za-z0-9_.]+)-(?P<abi>[A-Za-z0-9_.]+)-(?P<platform>[A-Za-z0-9_.]+)\.whl$`)
 	// https://packaging.python.org/en/latest/discussions/package-formats/
-	pythonSourceRegex = regexp.MustCompile(`^(?P<package>[\w\.]+)-(?P<version>.+?)(?P<ext>\.(zip|tar\.gz|tar\.bz2|tar\.xz|tar\.Z|tar))$`)
+	// TODO: Revisit hyphenated sdist versions (like -post1) if common.
+	pythonSourceRegex = regexp.MustCompile(`^(?P<package>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)-(?P<version>[0-9][0-9A-Za-z.+]*)\.(?:zip|tar\.gz|tar\.bz2|tar\.xz|tar\.Z|tar)$`)
 )
 
 // NPM
 var (
-	npmVersionSuffixRegex       = regexp.MustCompile(`-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$`)
-	npmLegacyVersionSuffixRegex = regexp.MustCompile(`-(\d+\.\d+\.\d+)(alpha|beta|dev|pre|rc)(\d*)$`)
+	npmNameRegex          = regexp.MustCompile(`^[A-Za-z0-9._~-]+$`)
+	npmVersionRegex       = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	npmLegacyVersionRegex = regexp.MustCompile(`^(\d+\.\d+\.\d+)(alpha|beta|dev|pre|rc)(\d*)$`)
+	npmVersionOrTagRegex  = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+)
+
+// Maven
+var (
+	mavenSegRegex = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 )
 
 // Crates (Rust)
 var (
-	cratesAPIPathRegex = regexp.MustCompile(`^/api/v1/crates/(?P<name>[^/]+)/(?P<version>[^/]+)(?:/(?P<subpath>\w+))?$`)
+	cratesAPIPathRegex = regexp.MustCompile(`^/api/v1/crates/(?P<name>[A-Za-z0-9_-]+)/(?P<version>[A-Za-z0-9._+-]+)(?:/(?P<subpath>download|dependencies))?$`)
 )
 
 // git
 var (
+	githubSegRegex = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	// Standard Git API endpoint patterns
 	gitObjectPackRegex = regexp.MustCompile(`^/objects/pack/pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.(?:idx|pack)$`)
 	gitObjectRegex     = regexp.MustCompile(`^/objects/[a-f0-9]{2}/(?:[a-f0-9]{38}|[a-f0-9]{62})$`)
@@ -51,10 +61,10 @@ var (
 
 // Debian/Ubuntu apt
 var (
-	debPoolPathRegex = regexp.MustCompile(`^pool/(?:updates/)?[^/]+/[^/]+/[^/]+/(?P<filename>[^/]+)$`)
-	debBinaryRegex   = regexp.MustCompile(`^(?P<package>[^_]+)_(?P<version>[^_]+)_(?P<arch>[^.]+)\.u?deb$`)
-	debSourceRegex   = regexp.MustCompile(`^(?P<package>[^_]+)_(?P<version>[^_]+)\.(?:dsc|orig\.tar\.\w+|debian\.tar\.\w+|diff\.gz|native\.tar\.\w+)$`)
-	debMetadataRegex = regexp.MustCompile(`^(?:.*/)?(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[^/]*|Translation[^/]*|by-hash/.+)$`)
+	debPoolPathRegex = regexp.MustCompile(`^pool/(?:updates/)?[a-z0-9-]+/[a-z0-9.+-]+/[a-z0-9.+-]+/(?P<filename>[A-Za-z0-9.+~_-]+)$`)
+	debBinaryRegex   = regexp.MustCompile(`^(?P<package>[a-z0-9][a-z0-9.+-]*)_(?P<version>[A-Za-z0-9.+~-]+)_(?P<arch>[a-z0-9-]+)\.u?deb$`)
+	debSourceRegex   = regexp.MustCompile(`^(?P<package>[a-z0-9][a-z0-9.+-]*)_(?P<version>[A-Za-z0-9.+~-]+)\.(?:dsc|orig\.tar\.[a-z0-9]+|debian\.tar\.[a-z0-9]+|diff\.gz|native\.tar\.[a-z0-9]+)$`)
+	debMetadataRegex = regexp.MustCompile(`^dists/[A-Za-z0-9._/-]+/(?:InRelease|Release(?:\.gpg)?|Packages(?:\.xz|\.gz|\.bz2)?|Sources(?:\.xz|\.gz)?|Contents[A-Za-z0-9._-]*|Translation[A-Za-z0-9._-]*|by-hash/(?:SHA256|SHA512|SHA1|MD5Sum)/[a-f0-9]+)$`)
 )
 
 // misc
@@ -279,7 +289,7 @@ func classifyAlpine(host, p string) (Resource, error) {
 
 func classifyPyPIAPI(host, p string) (Resource, error) {
 	if rest, ok := strings.CutPrefix(p, "/simple/"); ok {
-		if pkg, ok := strings.CutSuffix(rest, "/"); ok && pkg != "" && !strings.Contains(pkg, "/") {
+		if pkg, ok := strings.CutSuffix(rest, "/"); ok && pypiPkgRegex.MatchString(pkg) {
 			return Resource{Kind: KindMetadata, Host: host, Ecosystem: "pypi", Package: pkg}, nil
 		}
 	}
@@ -341,39 +351,44 @@ func classifyNPM(host, p string) (Resource, error) {
 		return Resource{}, ErrUnclassified
 	}
 	segs := strings.Split(trimmed, "/")
-	var pkg string
+	var pkg, unscoped string
 	var rest []string
 	if scope, ok := strings.CutPrefix(segs[0], "@"); ok {
-		if len(segs) < 2 || scope == "" || segs[1] == "" {
+		if len(segs) < 2 || scope == "-" || segs[1] == "-" || !npmNameRegex.MatchString(scope) || !npmNameRegex.MatchString(segs[1]) {
 			return Resource{}, ErrUnclassified
 		}
 		pkg = segs[0] + "/" + segs[1]
+		unscoped = segs[1]
 		rest = segs[2:]
 	} else {
-		if segs[0] == "" {
+		if segs[0] == "-" || !npmNameRegex.MatchString(segs[0]) {
 			return Resource{}, ErrUnclassified
 		}
 		pkg = segs[0]
+		unscoped = segs[0]
 		rest = segs[1:]
 	}
 	switch len(rest) {
 	case 1:
-		if rest[0] == "" {
+		if rest[0] == "-" || !npmVersionOrTagRegex.MatchString(rest[0]) {
 			return Resource{}, ErrUnclassified
 		}
 		return Resource{Kind: KindMetadata, Host: host, Ecosystem: "npm", Package: pkg, Version: rest[0]}, nil
 	case 2:
 		tarball, ok := strings.CutSuffix(rest[1], ".tgz")
-		if rest[0] != "-" || !ok {
+		if strings.HasSuffix(p, "/") || rest[0] != "-" || !ok {
 			return Resource{}, ErrUnclassified
 		}
-		var ver string
-		if m := npmVersionSuffixRegex.FindStringSubmatch(tarball); len(m) >= 2 {
-			ver = m[1]
-		} else if m := npmLegacyVersionSuffixRegex.FindStringSubmatch(tarball); len(m) >= 4 {
-			ver = fmt.Sprintf("%s-%s%s", m[1], m[2], m[3])
-		} else {
+		ver, ok := strings.CutPrefix(tarball, unscoped+"-")
+		if !ok {
 			return Resource{}, ErrUnclassified
+		}
+		if !npmVersionRegex.MatchString(ver) {
+			m := npmLegacyVersionRegex.FindStringSubmatch(ver)
+			if m == nil {
+				return Resource{}, ErrUnclassified
+			}
+			ver = fmt.Sprintf("%s-%s%s", m[1], m[2], m[3])
 		}
 		return Resource{
 			Kind:      KindArtifact,
@@ -416,7 +431,7 @@ func classifyMaven(host, p, prefix string) (Resource, error) {
 	}
 	segs := strings.Split(rest, "/")
 	for _, s := range segs {
-		if s == "" {
+		if !mavenSegRegex.MatchString(s) {
 			return Resource{}, ErrUnclassified
 		}
 	}
@@ -494,7 +509,7 @@ func classifyGitHub(host, p string) (Resource, error) {
 	}
 	owner := segs[0]
 	repoName := strings.TrimSuffix(segs[1], ".git")
-	if owner == "" || repoName == "" {
+	if !githubSegRegex.MatchString(owner) || !githubSegRegex.MatchString(repoName) || repoName == "." || repoName == ".." {
 		return Resource{}, ErrUnclassified
 	}
 	repo := owner + "/" + repoName
