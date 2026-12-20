@@ -280,6 +280,24 @@ func TestNPMStrategies(t *testing.T) {
 				OutputPath: "the_dir/the_artifact",
 			},
 		},
+		{
+			"CustomBuildWorkspaceRoot",
+			&NPMCustomBuild{
+				Location:      rebuild.Location{Dir: "packages/pkg", Ref: "the_ref", Repo: "the_repo"},
+				NPMVersion:    "10.0.0",
+				NodeVersion:   "22.0.0",
+				Command:       "build",
+				WorkspaceRoot: ".",
+			},
+			rebuild.Instructions{
+				Location:   rebuild.Location{Dir: "packages/pkg", Ref: "the_ref", Repo: "the_repo"},
+				Requires:   rebuild.RequiredEnv{SystemDeps: []string{"git", "npm"}},
+				Source:     "git checkout --force 'the_ref'",
+				Deps:       "wget -O - https://unofficial-builds.nodejs.org/download/release/v22.0.0/node-v22.0.0-linux-x64-musl.tar.gz | tar xzf - --strip-components=1 -C /usr/local/\n/usr/local/bin/npx --package=npm@10.0.0 -c 'npm install --force --no-audit'",
+				Build:      `/usr/local/bin/npx --package=npm@10.0.0 -c 'cd packages/pkg && npm run build && npm pack'`,
+				OutputPath: "packages/pkg/the_artifact",
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -360,6 +378,26 @@ npm_version: 8.19.3
 			// Compare original struct with round-tripped struct
 			if diff := cmp.Diff(tc.build, gotBuild); diff != "" {
 				t.Errorf("Round-trip mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNPMStrategyValidation(t *testing.T) {
+	target := rebuild.Target{Ecosystem: rebuild.NPM, Package: "pkg", Version: "1.0.0", Artifact: "pkg-1.0.0.tgz"}
+	tests := []struct {
+		name     string
+		strategy rebuild.Strategy
+	}{
+		{
+			name:     "InvalidWorkspaceRoot",
+			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", WorkspaceRoot: "../escape"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.strategy.GenerateFor(target, rebuild.BuildEnv{}); err == nil {
+				t.Errorf("GenerateFor() succeeded, want error")
 			}
 		})
 	}

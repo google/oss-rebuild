@@ -82,10 +82,34 @@ func (s *Scripts) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// Workspaces is a package.json workspaces list. It unpacks both the array form
+// and the {"packages": [...]} object form accepted by npm, ignoring unexpected
+// shapes so they do not fail parsing the rest of the manifest.
+// Reference: https://github.com/npm/map-workspaces/blob/main/lib/index.js
+type Workspaces []string
+
+func (w *Workspaces) UnmarshalJSON(b []byte) error {
+	var list []string
+	if json.Unmarshal(b, &list) == nil {
+		*w = list
+		return nil
+	}
+	var obj struct {
+		Packages []string `json:"packages"`
+	}
+	if json.Unmarshal(b, &obj) == nil {
+		*w = obj.Packages
+		return nil
+	}
+	*w = nil
+	return nil
+}
+
 type PackageJSON struct {
-	Name    string  `json:"name"`
-	Version string  `json:"version"`
-	Scripts Scripts `json:"scripts"`
+	Name       string     `json:"name"`
+	Version    string     `json:"version"`
+	Scripts    Scripts    `json:"scripts"`
+	Workspaces Workspaces `json:"workspaces,omitempty"`
 }
 
 var registryURL = urlx.MustParse("https://registry.npmjs.org")

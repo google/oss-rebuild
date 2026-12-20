@@ -4,6 +4,7 @@
 package npm
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 
@@ -55,6 +56,9 @@ type NPMCustomBuild struct {
 	RegistryTime      time.Time `json:"registry_time" yaml:"registry_time"`
 	PrepackRemoveDeps bool      `json:"prepack_remove_deps,omitempty" yaml:"prepack_remove_deps,omitempty"`
 	KeepRoot          bool      `json:"keep_root,omitempty" yaml:"keep_root,omitempty"`
+	// WorkspaceRoot is the repo-relative directory where dependencies are
+	// installed ("." for the repo root). Empty installs in Location.Dir.
+	WorkspaceRoot string `json:"workspace_root,omitempty" yaml:"workspace_root,omitempty"`
 }
 
 var _ rebuild.Strategy = &NPMCustomBuild{}
@@ -75,6 +79,7 @@ func (b *NPMCustomBuild) ToWorkflow() *rebuild.WorkflowStrategy {
 				"registryTime": registryTime,
 				"nodeVersion":  b.NodeVersion,
 				"npmVersion":   b.NPMVersion,
+				"installDir":   cmp.Or(b.WorkspaceRoot, b.Location.Dir),
 			},
 		}},
 		Build: []flow.Step{{
@@ -93,6 +98,9 @@ func (b *NPMCustomBuild) ToWorkflow() *rebuild.WorkflowStrategy {
 
 // GenerateFor generates the instructions for a NPMCustomBuild.
 func (b *NPMCustomBuild) GenerateFor(t rebuild.Target, be rebuild.BuildEnv) (rebuild.Instructions, error) {
+	if err := (rebuild.Location{Dir: b.WorkspaceRoot}).Validate(); err != nil {
+		return rebuild.Instructions{}, err
+	}
 	return b.ToWorkflow().GenerateFor(t, be)
 }
 
@@ -154,7 +162,7 @@ var toolkit = []*flow.Tool{
 						{{- /* NOTE: npm 11.3+ drops the registry URL credentials when it rewrites tarball URLs onto the registry host, which timewarp rejects. Fetching tarballs from their original host needs allow-remote as of npm 12. */ -}}
 						{{- if ge (cmpSemver .With.npmVersion "11.3.0") 0}} --replace-registry-host=never --allow-remote=all{{end}}`,
 					"npmVersion": "{{.With.npmVersion}}",
-					"dir":        "{{.Location.Dir}}",
+					"dir":        `{{if ne .With.dir ""}}{{.With.dir}}{{else}}{{.Location.Dir}}{{end}}`,
 					"locator":    "{{.With.locator}}",
 				},
 			},
@@ -176,6 +184,7 @@ var toolkit = []*flow.Tool{
 				With: map[string]string{
 					"npmVersion":   "{{.With.npmVersion}}",
 					"registryTime": "{{.With.registryTime}}",
+					"dir":          "{{.With.installDir}}",
 					"locator":      "/usr/local/bin/",
 				},
 			},

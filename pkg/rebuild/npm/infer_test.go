@@ -17,6 +17,7 @@ import (
 	"github.com/google/oss-rebuild/internal/httpx/httpxtest"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	reg "github.com/google/oss-rebuild/pkg/registry/npm"
+	"github.com/msuozzo/go-git2"
 )
 
 func TestPickNodeRelease(t *testing.T) {
@@ -678,6 +679,127 @@ func TestInferStrategy_NPM(t *testing.T) {
 				if diff := cmp.Diff(want, s); diff != "" {
 					t.Errorf("InferStrategy mismatch (-want +got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestContainsWorkspace(t *testing.T) {
+	tests := []struct {
+		name     string
+		patterns []string
+		rel      string
+		want     bool
+	}{
+		{name: "Exact", patterns: []string{"client-js"}, rel: "client-js", want: true},
+		{name: "SingleStar", patterns: []string{"packages/*"}, rel: "packages/a", want: true},
+		{name: "LeadingDotSlash", patterns: []string{"./packages/*"}, rel: "packages/a", want: true},
+		{name: "LeadingSlash", patterns: []string{"/packages/*"}, rel: "packages/a", want: true},
+		{name: "Globstar", patterns: []string{"packages/**"}, rel: "packages/utils/a", want: true},
+		{name: "GlobstarStar", patterns: []string{"packages/**/*"}, rel: "packages/a", want: true},
+		{name: "Excluded", patterns: []string{"packages/*", "!packages/b"}, rel: "packages/b", want: false},
+		{name: "Reincluded", patterns: []string{"packages/**", "!packages/b/**", "packages/b/a"}, rel: "packages/b/a", want: true},
+		{name: "UnsupportedPatternIgnored", patterns: []string{"packages/**/*", "!**/dist/**"}, rel: "packages/a", want: true},
+		{name: "Empty", rel: "packages/a", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, containsWorkspace(tc.patterns, tc.rel)); diff != "" {
+				t.Errorf("containsWorkspace() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFindWorkspaceRoot(t *testing.T) {
+	tests := []struct {
+		name     string
+		repoYAML string
+		pkgDir   string
+		want     string
+	}{
+		{
+			name: "RootPackage",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+`,
+			pkgDir: "",
+			want:   "",
+		},
+		{
+			name: "WorkspacesArray",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+      packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "packages/a",
+			want:   ".",
+		},
+		{
+			name: "WorkspacesObject",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": {"packages": ["packages/*"]}}
+      packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "packages/a",
+			want:   ".",
+		},
+		{
+			name: "NestedWorkspace",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      js/package.json: |
+        {"workspaces": ["packages/*"]}
+      js/packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "js/packages/a",
+			want:   "js",
+		},
+		{
+			name: "UnlistedSubdir",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+      tools/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "tools/a",
+			want:   "",
+		},
+		{
+			name: "InvalidPath",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+`,
+			pkgDir: "../packages/a",
+			want:   "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := must(gitxtest.CreateRepoFromYAML(tc.repoYAML, nil))
+			c := must(repo.Repository.CommitObject(git2.NewHash(repo.Commits["c1"].String())))
+			tree := must(c.Tree())
+			if diff := cmp.Diff(tc.want, findWorkspaceRoot(tree, tc.pkgDir)); diff != "" {
+				t.Errorf("findWorkspaceRoot() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
