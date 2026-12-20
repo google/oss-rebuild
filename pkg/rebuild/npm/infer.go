@@ -24,6 +24,7 @@ import (
 	npmreg "github.com/google/oss-rebuild/pkg/registry/npm"
 	"github.com/msuozzo/go-git2"
 	"github.com/pkg/errors"
+	"gopkg.in/yaml.v3"
 )
 
 func getPackageJSON(tree *git2.Tree, path string) (pkgJSON npmreg.PackageJSON, err error) {
@@ -53,9 +54,10 @@ func containsWorkspace(patterns []string, rel string) bool {
 	return matched
 }
 
-// findWorkspaceRoot returns the nearest ancestor directory of pkgDir whose
-// package.json workspaces include pkgDir ("." for the repo root), or "".
-func findWorkspaceRoot(tree *git2.Tree, pkgDir string) string {
+// findOwningWorkspace returns the nearest ancestor directory of pkgDir whose
+// workspace patterns from packagesAt include pkgDir ("." for the repo root),
+// or "".
+func findOwningWorkspace(tree *git2.Tree, pkgDir string, packagesAt func(*git2.Tree, string) []string) string {
 	pkgDir = path.Clean(pkgDir)
 	if !fs.ValidPath(pkgDir) {
 		return ""
@@ -63,9 +65,117 @@ func findWorkspaceRoot(tree *git2.Tree, pkgDir string) string {
 	for d := pkgDir; d != "."; {
 		d = path.Dir(d)
 		rel := strings.TrimPrefix(pkgDir, d+"/")
-		if m, err := getPackageJSON(tree, path.Join(d, "package.json")); err == nil && containsWorkspace(m.Workspaces, rel) {
+		if containsWorkspace(packagesAt(tree, d), rel) {
 			return d
 		}
+	}
+	return ""
+}
+
+func npmWorkspacePackages(tree *git2.Tree, dir string) []string {
+	m, err := getPackageJSON(tree, path.Join(dir, "package.json"))
+	if err != nil {
+		return nil
+	}
+	return m.Workspaces
+}
+
+// findWorkspaceRoot returns the nearest ancestor directory of pkgDir whose
+// package.json workspaces include pkgDir ("." for the repo root), or "".
+func findWorkspaceRoot(tree *git2.Tree, pkgDir string) string {
+	return findOwningWorkspace(tree, pkgDir, npmWorkspacePackages)
+}
+
+// pnpmWorkspacePackages returns the packages list from pnpm-workspace.yaml in
+// dir, or nil when absent or containing only standalone settings.
+// Reference: https://github.com/pnpm/pnpm/blob/release/10/workspace/read-manifest/src/index.ts
+func pnpmWorkspacePackages(tree *git2.Tree, dir string) []string {
+	f, err := tree.File(path.Join(dir, "pnpm-workspace.yaml"))
+	if err != nil {
+		return nil
+	}
+	raw, err := f.Contents()
+	if err != nil {
+		return nil
+	}
+	var ws struct {
+		Packages []string `yaml:"packages"`
+	}
+	if yaml.Unmarshal([]byte(raw), &ws) != nil {
+		return nil
+	}
+	return ws.Packages
+}
+
+func pinnedPNPMVersion(tree *git2.Tree, dir string) string {
+	if _, err := tree.File(path.Join(dir, "pnpm-lock.yaml")); err != nil {
+		return ""
+	}
+	m, err := getPackageJSON(tree, path.Join(dir, "package.json"))
+	if err != nil {
+		return ""
+	}
+	return parsePNPMVersion(m.PackageManager)
+}
+
+// findPNPMProject returns the workspace root ("" when standalone, "." for the
+// repo root) and pinned pnpm version when pkgDir is a standalone pinned pnpm
+// package or belongs to an ancestor pinned pnpm workspace.
+func findPNPMProject(tree *git2.Tree, pkgDir string) (wsRoot, version string) {
+	pkgDir = path.Clean(pkgDir)
+	if !fs.ValidPath(pkgDir) {
+		return "", ""
+	}
+	if v := pinnedPNPMVersion(tree, pkgDir); v != "" {
+		return "", v
+	}
+	if d := findOwningWorkspace(tree, pkgDir, pnpmWorkspacePackages); d != "" {
+		if v := pinnedPNPMVersion(tree, d); v != "" {
+			return d, v
+		}
+	}
+	return "", ""
+}
+
+// pnpmStrippedScripts are the lifecycle scripts pnpm's createExportableManifest
+// removes from package.json when packing.
+// Reference: https://github.com/pnpm/pnpm/blob/release/10/pkg-manifest/exportable-manifest/src/index.ts
+var pnpmStrippedScripts = []string{"prepublishOnly", "prepack", "prepare", "postpack", "publish", "postpublish"}
+
+// parsePNPMVersion extracts an exact pnpm version from a packageManager field
+// such as "pnpm@10.23.0+sha512.abc".
+func parsePNPMVersion(pm npmreg.PackageManager) string {
+	name, ver, ok := strings.Cut(strings.TrimSpace(string(pm)), "@")
+	if !ok || name != "pnpm" {
+		return ""
+	}
+	ver, _, _ = strings.Cut(ver, "+")
+	sv, err := semver.New(ver)
+	if err != nil {
+		return ""
+	}
+	return sv.String()
+}
+
+// pickPNPMPackTool returns "pnpm" when the published manifest matches pnpm
+// pack, or "" to pack with npm. Pack-only packages without a strip signal
+// return "" so they stay on NPMPackBuild and skip installing Node and deps.
+func pickPNPMPackTool(pkgJSON npmreg.PackageJSON, vmeta *npmreg.NPMVersion, needsBuild bool) string {
+	srcPM, pubPM := pkgJSON.PackageManager != "", vmeta.PackageManager != ""
+	if srcPM && pubPM {
+		return ""
+	}
+	stripped := srcPM
+	for _, s := range pnpmStrippedScripts {
+		_, inSrc := pkgJSON.Scripts[s]
+		_, inPub := vmeta.Scripts[s]
+		if inSrc && inPub {
+			return ""
+		}
+		stripped = stripped || inSrc
+	}
+	if stripped || vmeta.NPMVersion == "" || needsBuild {
+		return "pnpm"
 	}
 	return ""
 }
@@ -400,18 +510,23 @@ func inferBuild(rcfg *rebuild.RepoConfig, vmeta *npmreg.NPMVersion, loc rebuild.
 	pkgJSON, err := getPackageJSON(tree, path.Join(loc.Dir, "package.json"))
 	if err != nil {
 		log.Println("error fetching package.json:", err.Error())
-	} else if pkgJSON.Scripts != nil {
+	} else {
 		_, hasPrepare := pkgJSON.Scripts["prepare"]
 		_, hasPrepack := pkgJSON.Scripts["prepack"]
 		// TODO: Detect similarly named scripts
 		_, hasBuild := pkgJSON.Scripts["build"]
-		if hasPrepack || hasPrepare || hasBuild {
+		needsBuild := hasPrepack || hasPrepare || hasBuild
+		pnpmRoot, pnpmv := findPNPMProject(tree, loc.Dir)
+		var packTool string
+		if pnpmv != "" {
+			packTool = pickPNPMPackTool(pkgJSON, vmeta, needsBuild)
+		}
+		if needsBuild || packTool != "" {
 			// TODO: Consider limiting this case to only packages with a 'dist/' dir.
 			node, err := PickNodeRelease(vmeta, ut)
 			if err != nil {
 				return nil, errors.Wrap(err, "[INTERNAL] picking node version")
 			}
-			// TODO: detect and install pnpm
 			// TODO: detect and install yarn
 			b := &NPMCustomBuild{
 				NPMVersion:      npmv,
@@ -419,16 +534,22 @@ func inferBuild(rcfg *rebuild.RepoConfig, vmeta *npmreg.NPMVersion, loc rebuild.
 				VersionOverride: versionOverride,
 				RegistryTime:    ut,
 				Location:        loc,
-				WorkspaceRoot:   findWorkspaceRoot(tree, loc.Dir),
 			}
 			if hasBuild {
 				b.Command = "build"
 			}
-			if !(hasPrepare || hasPrepack) {
-				b.PrepackRemoveDeps = true
-			}
-			if v, _ := semver.New(npmv); v.Major <= 6 { // NOTE: PickNPMVersion guarantees a valid semver
-				b.KeepRoot = true
+			if pnpmv != "" {
+				b.WorkspaceRoot = pnpmRoot
+				b.PNPMVersion = pnpmv
+				b.PackTool = packTool
+			} else {
+				b.WorkspaceRoot = findWorkspaceRoot(tree, loc.Dir)
+				if !(hasPrepare || hasPrepack) {
+					b.PrepackRemoveDeps = true
+				}
+				if v, _ := semver.New(npmv); v.Major <= 6 { // NOTE: PickNPMVersion guarantees a valid semver
+					b.KeepRoot = true
+				}
 			}
 			return b, nil
 		}

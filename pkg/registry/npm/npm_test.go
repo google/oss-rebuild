@@ -377,3 +377,26 @@ func TestWorkspacesUnmarshal(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageManagerUnmarshal(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want PackageManager
+	}{
+		{name: "String", doc: `{"packageManager":"pnpm@10.23.0"}`, want: "pnpm@10.23.0"},
+		{name: "Null", doc: `{"packageManager":null}`, want: ""},
+		{name: "NonString", doc: `{"packageManager":{"name":"pnpm"}}`, want: `{"name":"pnpm"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var pkg PackageJSON
+			if err := json.Unmarshal([]byte(tc.doc), &pkg); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, pkg.PackageManager); diff != "" {
+				t.Errorf("PackageManager mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

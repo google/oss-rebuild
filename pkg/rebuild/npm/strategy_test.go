@@ -298,6 +298,50 @@ func TestNPMStrategies(t *testing.T) {
 				OutputPath: "packages/pkg/the_artifact",
 			},
 		},
+		{
+			"CustomBuildPNPMWorkspace",
+			&NPMCustomBuild{
+				Location:      rebuild.Location{Dir: "js/packages/pkg", Ref: "the_ref", Repo: "the_repo"},
+				NPMVersion:    "10.0.0",
+				NodeVersion:   "22.0.0",
+				Command:       "build",
+				WorkspaceRoot: "js",
+				PNPMVersion:   "10.23.0",
+				PackTool:      "pnpm",
+			},
+			rebuild.Instructions{
+				Location: rebuild.Location{Dir: "js/packages/pkg", Ref: "the_ref", Repo: "the_repo"},
+				Requires: rebuild.RequiredEnv{SystemDeps: []string{"git", "npm"}},
+				Source:   "git checkout --force 'the_ref'",
+				Deps: `wget -O - https://unofficial-builds.nodejs.org/download/release/v22.0.0/node-v22.0.0-linux-x64-musl.tar.gz | tar xzf - --strip-components=1 -C /usr/local/
+(cd /tmp && /usr/local/bin/npm install -g pnpm@10.23.0)
+(cd js && CI=true npm_config_manage_package_manager_versions=false pnpm install --frozen-lockfile)`,
+				Build: `(cd js && CI=true npm_config_manage_package_manager_versions=false pnpm --filter '{./packages/pkg}...' run --if-present build)
+(cd js/packages/pkg && CI=true npm_config_manage_package_manager_versions=false pnpm pack --pack-destination "$PWD")`,
+				OutputPath: "js/packages/pkg/the_artifact",
+			},
+		},
+		{
+			"CustomBuildPNPMNPMPack",
+			&NPMCustomBuild{
+				Location:    rebuild.Location{Ref: "the_ref", Repo: "the_repo"},
+				NPMVersion:  "10.0.0",
+				NodeVersion: "22.0.0",
+				Command:     "build",
+				PNPMVersion: "10.23.0",
+			},
+			rebuild.Instructions{
+				Location: rebuild.Location{Ref: "the_ref", Repo: "the_repo"},
+				Requires: rebuild.RequiredEnv{SystemDeps: []string{"git", "npm"}},
+				Source:   "git checkout --force 'the_ref'",
+				Deps: `wget -O - https://unofficial-builds.nodejs.org/download/release/v22.0.0/node-v22.0.0-linux-x64-musl.tar.gz | tar xzf - --strip-components=1 -C /usr/local/
+(cd /tmp && /usr/local/bin/npm install -g pnpm@10.23.0)
+(CI=true npm_config_manage_package_manager_versions=false pnpm install --frozen-lockfile)`,
+				Build: `(CI=true npm_config_manage_package_manager_versions=false pnpm run build)
+/usr/local/bin/npx --package=npm@10.0.0 -c 'npm pack'`,
+				OutputPath: "the_artifact",
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -392,6 +436,30 @@ func TestNPMStrategyValidation(t *testing.T) {
 		{
 			name:     "InvalidWorkspaceRoot",
 			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", WorkspaceRoot: "../escape"},
+		},
+		{
+			name:     "WorkspaceRootOutsideDir",
+			strategy: &NPMCustomBuild{Location: rebuild.Location{Dir: "other/pkg"}, NPMVersion: "10.0.0", NodeVersion: "22.0.0", WorkspaceRoot: "js"},
+		},
+		{
+			name:     "WorkspaceRootEqualsDir",
+			strategy: &NPMCustomBuild{Location: rebuild.Location{Dir: "js"}, NPMVersion: "10.0.0", NodeVersion: "22.0.0", WorkspaceRoot: "js"},
+		},
+		{
+			name:     "WorkspaceRootAtRepoRoot",
+			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", WorkspaceRoot: "."},
+		},
+		{
+			name:     "InvalidPNPMVersion",
+			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", PNPMVersion: "10.0.0;id"},
+		},
+		{
+			name:     "PackToolPNPMWithoutVersion",
+			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", PackTool: "pnpm"},
+		},
+		{
+			name:     "UnsupportedPackTool",
+			strategy: &NPMCustomBuild{NPMVersion: "10.0.0", NodeVersion: "22.0.0", PNPMVersion: "10.0.0", PackTool: "yarn"},
 		},
 	}
 	for _, tc := range tests {

@@ -6,11 +6,14 @@ package npm
 import (
 	"cmp"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/google/oss-rebuild/internal/semver"
 	"github.com/google/oss-rebuild/internal/textwrap"
 	"github.com/google/oss-rebuild/pkg/rebuild/flow"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
+	"github.com/pkg/errors"
 )
 
 type NPMPackBuild struct {
@@ -59,11 +62,18 @@ type NPMCustomBuild struct {
 	// WorkspaceRoot is the repo-relative directory where dependencies are
 	// installed ("." for the repo root). Empty installs in Location.Dir.
 	WorkspaceRoot string `json:"workspace_root,omitempty" yaml:"workspace_root,omitempty"`
+	// PNPMVersion installs and builds with this pnpm version using a frozen lockfile.
+	PNPMVersion string `json:"pnpm_version,omitempty" yaml:"pnpm_version,omitempty"`
+	// PackTool selects the CLI used to pack the tarball. Empty defaults to npm.
+	PackTool string `json:"pack_tool,omitempty" yaml:"pack_tool,omitempty"`
 }
 
 var _ rebuild.Strategy = &NPMCustomBuild{}
 
 func (b *NPMCustomBuild) ToWorkflow() *rebuild.WorkflowStrategy {
+	if b.PNPMVersion != "" {
+		return b.pnpmWorkflow()
+	}
 	var registryTime string
 	if !b.RegistryTime.IsZero() {
 		registryTime = b.RegistryTime.Format(time.RFC3339)
@@ -96,10 +106,88 @@ func (b *NPMCustomBuild) ToWorkflow() *rebuild.WorkflowStrategy {
 	}
 }
 
+// TODO: Consider moving this to a separate strategy if pnpm-specific options grow.
+func (b *NPMCustomBuild) pnpmWorkflow() *rebuild.WorkflowStrategy {
+	build := []flow.Step{{
+		Uses: "npm/version-override",
+		With: map[string]string{"version": b.VersionOverride, "dir": b.Location.Dir},
+	}}
+	if b.Command != "" {
+		dir, args := b.Location.Dir, "run "+b.Command
+		if b.WorkspaceRoot != "" {
+			// NOTE: Braces are required so pnpm parses the path selector with
+			// includeDependencies instead of dropping the trailing ellipsis.
+			relDir := strings.TrimPrefix(b.Location.Dir, b.WorkspaceRoot+"/")
+			dir, args = b.WorkspaceRoot, fmt.Sprintf("--filter '{./%s}...' run --if-present %s", relDir, b.Command)
+		}
+		build = append(build, flow.Step{
+			Uses: "npm/pnpm",
+			With: map[string]string{"dir": dir, "args": args},
+		})
+	}
+	switch b.PackTool {
+	case "pnpm":
+		// NOTE: pnpm resolves default and relative --pack-destination paths against
+		// publishConfig.directory, so pass "$PWD" to keep the tarball in dir.
+		// Reference: https://github.com/pnpm/pnpm/blob/release/10/releasing/plugin-commands-publishing/src/pack.ts
+		build = append(build, flow.Step{
+			Uses: "npm/pnpm",
+			With: map[string]string{"dir": b.Location.Dir, "args": `pack --pack-destination "$PWD"`},
+		})
+	case "", "npm":
+		build = append(build, flow.Step{
+			Uses: "npm/npx",
+			With: map[string]string{
+				"command":    "npm pack",
+				"npmVersion": b.NPMVersion,
+				"dir":        b.Location.Dir,
+				"locator":    "/usr/local/bin/",
+			},
+		})
+	default:
+		// TODO: Return an error once rebuild.Flowable supports errors (checked in GenerateFor).
+	}
+	return &rebuild.WorkflowStrategy{
+		Location: b.Location,
+		Source:   []flow.Step{{Uses: "git-checkout"}},
+		Deps: []flow.Step{
+			{Uses: "npm/install-node", With: map[string]string{"nodeVersion": b.NodeVersion}},
+			{Uses: "npm/install-pnpm", With: map[string]string{"version": b.PNPMVersion}},
+			{Uses: "npm/pnpm", With: map[string]string{"dir": cmp.Or(b.WorkspaceRoot, b.Location.Dir), "args": "install --frozen-lockfile"}},
+		},
+		Build:     build,
+		OutputDir: b.Location.Dir,
+	}
+}
+
 // GenerateFor generates the instructions for a NPMCustomBuild.
 func (b *NPMCustomBuild) GenerateFor(t rebuild.Target, be rebuild.BuildEnv) (rebuild.Instructions, error) {
-	if err := (rebuild.Location{Dir: b.WorkspaceRoot}).Validate(); err != nil {
-		return rebuild.Instructions{}, err
+	if b.WorkspaceRoot != "" {
+		if err := (rebuild.Location{Dir: b.WorkspaceRoot}).Validate(); err != nil {
+			return rebuild.Instructions{}, err
+		}
+		if err := b.Location.Validate(); err != nil {
+			return rebuild.Instructions{}, err
+		}
+		inRoot := (b.WorkspaceRoot == "." && b.Location.Dir != "" && b.Location.Dir != ".") ||
+			strings.HasPrefix(b.Location.Dir, b.WorkspaceRoot+"/")
+		if !inRoot {
+			return rebuild.Instructions{}, errors.Errorf("workspace_root %q does not contain dir %q", b.WorkspaceRoot, b.Location.Dir)
+		}
+	}
+	if b.PNPMVersion != "" {
+		if sv, err := semver.New(b.PNPMVersion); err != nil || sv.Build != "" {
+			return rebuild.Instructions{}, errors.Errorf("invalid pnpm version: %q", b.PNPMVersion)
+		}
+	}
+	switch b.PackTool {
+	case "", "npm":
+	case "pnpm":
+		if b.PNPMVersion == "" {
+			return rebuild.Instructions{}, errors.New("pack_tool pnpm requires pnpm_version")
+		}
+	default:
+		return rebuild.Instructions{}, errors.Errorf("unsupported pack tool: %q", b.PackTool)
 	}
 	return b.ToWorkflow().GenerateFor(t, be)
 }
@@ -167,6 +255,20 @@ var toolkit = []*flow.Tool{
 				},
 			},
 		},
+	},
+	{
+		Name: "npm/install-pnpm",
+		Steps: []flow.Step{{
+			// NOTE: Install outside /src so the repo's .npmrc and devEngines do not
+			// interfere with installing pnpm itself.
+			Runs: `(cd /tmp && /usr/local/bin/npm install -g pnpm@{{.With.version}})`,
+		}},
+	},
+	{
+		Name: "npm/pnpm",
+		Steps: []flow.Step{{
+			Runs: `({{if and (ne .With.dir ".") (ne .With.dir "")}}cd {{.With.dir}} && {{end}}CI=true npm_config_manage_package_manager_versions=false pnpm {{.With.args}})`,
+		}},
 	},
 
 	// Composite tools for common dependency setups
