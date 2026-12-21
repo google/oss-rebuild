@@ -57,7 +57,8 @@ type NPMVersion struct {
 	Dist          `json:"dist"`
 	RawRepository json.RawMessage `json:"repository"`
 	Repository
-	Scripts Scripts `json:"scripts"`
+	Scripts        Scripts        `json:"scripts"`
+	PackageManager PackageManager `json:"packageManager,omitempty"`
 }
 
 // Scripts is a package.json scripts map. The registry stores whatever a
@@ -82,10 +83,49 @@ func (s *Scripts) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// Workspaces is a package.json workspaces list. It unpacks both the array form
+// and the {"packages": [...]} object form accepted by npm, ignoring unexpected
+// shapes so they do not fail parsing the rest of the manifest.
+// Reference: https://github.com/npm/map-workspaces/blob/main/lib/index.js
+type Workspaces []string
+
+func (w *Workspaces) UnmarshalJSON(b []byte) error {
+	var list []string
+	if json.Unmarshal(b, &list) == nil {
+		*w = list
+		return nil
+	}
+	var obj struct {
+		Packages []string `json:"packages"`
+	}
+	if json.Unmarshal(b, &obj) == nil {
+		*w = obj.Packages
+		return nil
+	}
+	*w = nil
+	return nil
+}
+
+// PackageManager is a package.json packageManager field. Non-string values are
+// kept as JSON text (and null becomes empty) so they do not fail parsing the
+// rest of the manifest while preserving field presence.
+type PackageManager string
+
+func (p *PackageManager) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		s = string(b)
+	}
+	*p = PackageManager(s)
+	return nil
+}
+
 type PackageJSON struct {
-	Name    string  `json:"name"`
-	Version string  `json:"version"`
-	Scripts Scripts `json:"scripts"`
+	Name           string         `json:"name"`
+	Version        string         `json:"version"`
+	Scripts        Scripts        `json:"scripts"`
+	Workspaces     Workspaces     `json:"workspaces,omitempty"`
+	PackageManager PackageManager `json:"packageManager,omitempty"`
 }
 
 var registryURL = urlx.MustParse("https://registry.npmjs.org")

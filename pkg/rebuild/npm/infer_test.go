@@ -17,6 +17,7 @@ import (
 	"github.com/google/oss-rebuild/internal/httpx/httpxtest"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	reg "github.com/google/oss-rebuild/pkg/registry/npm"
+	"github.com/msuozzo/go-git2"
 )
 
 func TestPickNodeRelease(t *testing.T) {
@@ -678,6 +679,356 @@ func TestInferStrategy_NPM(t *testing.T) {
 				if diff := cmp.Diff(want, s); diff != "" {
 					t.Errorf("InferStrategy mismatch (-want +got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestContainsWorkspace(t *testing.T) {
+	tests := []struct {
+		name     string
+		patterns []string
+		rel      string
+		want     bool
+	}{
+		{name: "Exact", patterns: []string{"client-js"}, rel: "client-js", want: true},
+		{name: "SingleStar", patterns: []string{"packages/*"}, rel: "packages/a", want: true},
+		{name: "LeadingDotSlash", patterns: []string{"./packages/*"}, rel: "packages/a", want: true},
+		{name: "LeadingSlash", patterns: []string{"/packages/*"}, rel: "packages/a", want: true},
+		{name: "Globstar", patterns: []string{"packages/**"}, rel: "packages/utils/a", want: true},
+		{name: "GlobstarStar", patterns: []string{"packages/**/*"}, rel: "packages/a", want: true},
+		{name: "Excluded", patterns: []string{"packages/*", "!packages/b"}, rel: "packages/b", want: false},
+		{name: "Reincluded", patterns: []string{"packages/**", "!packages/b/**", "packages/b/a"}, rel: "packages/b/a", want: true},
+		{name: "UnsupportedPatternIgnored", patterns: []string{"packages/**/*", "!**/dist/**"}, rel: "packages/a", want: true},
+		{name: "Empty", rel: "packages/a", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, containsWorkspace(tc.patterns, tc.rel)); diff != "" {
+				t.Errorf("containsWorkspace() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFindWorkspaceRoot(t *testing.T) {
+	tests := []struct {
+		name     string
+		repoYAML string
+		pkgDir   string
+		want     string
+	}{
+		{
+			name: "RootPackage",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+`,
+			pkgDir: "",
+			want:   "",
+		},
+		{
+			name: "WorkspacesArray",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+      packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "packages/a",
+			want:   ".",
+		},
+		{
+			name: "WorkspacesObject",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": {"packages": ["packages/*"]}}
+      packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "packages/a",
+			want:   ".",
+		},
+		{
+			name: "NestedWorkspace",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      js/package.json: |
+        {"workspaces": ["packages/*"]}
+      js/packages/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "js/packages/a",
+			want:   "js",
+		},
+		{
+			name: "UnlistedSubdir",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+      tools/a/package.json: |
+        {"name": "a"}
+`,
+			pkgDir: "tools/a",
+			want:   "",
+		},
+		{
+			name: "InvalidPath",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"workspaces": ["packages/*"]}
+`,
+			pkgDir: "../packages/a",
+			want:   "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := must(gitxtest.CreateRepoFromYAML(tc.repoYAML, nil))
+			c := must(repo.Repository.CommitObject(git2.NewHash(repo.Commits["c1"].String())))
+			tree := must(c.Tree())
+			if diff := cmp.Diff(tc.want, findWorkspaceRoot(tree, tc.pkgDir)); diff != "" {
+				t.Errorf("findWorkspaceRoot() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestParsePNPMVersion(t *testing.T) {
+	tests := []struct {
+		name string
+		pm   reg.PackageManager
+		want string
+	}{
+		{name: "Exact", pm: "pnpm@10.23.0", want: "10.23.0"},
+		{name: "WithHash", pm: "pnpm@10.23.0+sha512.deadbeef", want: "10.23.0"},
+		{name: "RangeRejected", pm: "pnpm@^10.0.0", want: ""},
+		{name: "OtherPM", pm: "yarn@4.12.0", want: ""},
+		{name: "NonString", pm: `{"name":"pnpm"}`, want: ""},
+		{name: "Empty", pm: "", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, parsePNPMVersion(tc.pm)); diff != "" {
+				t.Errorf("parsePNPMVersion() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPickPNPMPackTool(t *testing.T) {
+	tests := []struct {
+		name       string
+		pkg        reg.PackageJSON
+		pub        reg.NPMVersion
+		needsBuild bool
+		want       string
+	}{
+		{name: "BuildDefaultsToPNPM", pub: reg.NPMVersion{NPMVersion: "11.0.0"}, needsBuild: true, want: "pnpm"},
+		{name: "KeptPackageManagerUsesNPM", pkg: reg.PackageJSON{PackageManager: "pnpm@10.0.0"}, pub: reg.NPMVersion{NPMVersion: "11.0.0", PackageManager: "pnpm@10.0.0"}, needsBuild: true, want: ""},
+		{name: "KeptStrippedScriptUsesNPM", pkg: reg.PackageJSON{Scripts: reg.Scripts{"prepack": "echo"}}, pub: reg.NPMVersion{NPMVersion: "11.0.0", Scripts: reg.Scripts{"prepack": "echo"}}, needsBuild: true, want: ""},
+		{name: "PackOnlyStrippedPackageManager", pkg: reg.PackageJSON{PackageManager: "pnpm@10.0.0"}, pub: reg.NPMVersion{NPMVersion: "11.0.0"}, want: "pnpm"},
+		{name: "PackOnlyMissingNPMVersion", want: "pnpm"},
+		{name: "PackOnlyUnchangedUsesNPM", pub: reg.NPMVersion{NPMVersion: "11.0.0"}, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, pickPNPMPackTool(tc.pkg, &tc.pub, tc.needsBuild)); diff != "" {
+				t.Errorf("pickPNPMPackTool() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestInferBuildPNPM(t *testing.T) {
+	ut := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name     string
+		repoYAML string
+		dir      string
+		vmeta    reg.NPMVersion
+		want     func(ref string) rebuild.Strategy
+	}{
+		{
+			name: "PinnedWorkspaceBuild",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"packageManager": "pnpm@10.23.0"}
+      pnpm-workspace.yaml: |
+        packages:
+          - packages/*
+      pnpm-lock.yaml: |
+        lockfileVersion: '9.0'
+      packages/a/package.json: |
+        {"name": "a", "version": "1.0.0", "scripts": {"build": "tsc"}}
+`,
+			dir:   "packages/a",
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:      rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref, Dir: "packages/a"},
+					NPMVersion:    "11.0.0",
+					NodeVersion:   "22.12.0",
+					Command:       "build",
+					RegistryTime:  ut,
+					WorkspaceRoot: ".",
+					PNPMVersion:   "10.23.0",
+					PackTool:      "pnpm",
+				}
+			},
+		},
+		{
+			name: "NestedPinnedWorkspace",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      js/package.json: |
+        {"packageManager": "pnpm@10.29.3"}
+      js/pnpm-workspace.yaml: |
+        packages:
+          - packages/**
+      js/pnpm-lock.yaml: |
+        lockfileVersion: '9.0'
+      js/packages/sub/a/package.json: |
+        {"name": "a", "version": "1.0.0", "scripts": {"build": "tsc"}}
+`,
+			dir:   "js/packages/sub/a",
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:      rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref, Dir: "js/packages/sub/a"},
+					NPMVersion:    "11.0.0",
+					NodeVersion:   "22.12.0",
+					Command:       "build",
+					RegistryTime:  ut,
+					WorkspaceRoot: "js",
+					PNPMVersion:   "10.29.3",
+					PackTool:      "pnpm",
+				}
+			},
+		},
+		{
+			name: "UnpinnedWorkspaceStaysLocalNPM",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"private": true}
+      pnpm-workspace.yaml: |
+        packages:
+          - packages/*
+      pnpm-lock.yaml: |
+        lockfileVersion: '9.0'
+      packages/a/package.json: |
+        {"name": "a", "version": "1.0.0", "scripts": {"build": "tsc"}}
+`,
+			dir:   "packages/a",
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:          rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref, Dir: "packages/a"},
+					NPMVersion:        "11.0.0",
+					NodeVersion:       "22.12.0",
+					Command:           "build",
+					RegistryTime:      ut,
+					PrepackRemoveDeps: true,
+				}
+			},
+		},
+		{
+			name: "SettingsOnlyWorkspaceIgnored",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"packageManager": "pnpm@10.23.0"}
+      pnpm-workspace.yaml: |
+        minimumReleaseAge: 2880
+      pnpm-lock.yaml: |
+        lockfileVersion: '9.0'
+      packages/a/package.json: |
+        {"name": "a", "version": "1.0.0", "scripts": {"build": "tsc"}}
+`,
+			dir:   "packages/a",
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:          rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref, Dir: "packages/a"},
+					NPMVersion:        "11.0.0",
+					NodeVersion:       "22.12.0",
+					Command:           "build",
+					RegistryTime:      ut,
+					PrepackRemoveDeps: true,
+				}
+			},
+		},
+		{
+			name: "MissingLockfileStaysNPM",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"name": "a", "version": "1.0.0", "packageManager": "pnpm@10.23.0", "scripts": {"build": "tsc"}}
+`,
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:          rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref},
+					NPMVersion:        "11.0.0",
+					NodeVersion:       "22.12.0",
+					Command:           "build",
+					RegistryTime:      ut,
+					PrepackRemoveDeps: true,
+				}
+			},
+		},
+		{
+			name: "PackOnlyStrippedPackageManager",
+			repoYAML: `commits:
+  - id: c1
+    files:
+      package.json: |
+        {"name": "a", "version": "1.0.0", "packageManager": "pnpm@12.23.0"}
+      pnpm-lock.yaml: |
+        lockfileVersion: '9.0'
+`,
+			vmeta: reg.NPMVersion{NPMVersion: "11.0.0", NodeVersion: "22.12.0"},
+			want: func(ref string) rebuild.Strategy {
+				return &NPMCustomBuild{
+					Location:     rebuild.Location{Repo: "https://github.com/org/repo", Ref: ref},
+					NPMVersion:   "11.0.0",
+					NodeVersion:  "22.12.0",
+					RegistryTime: ut,
+					PNPMVersion:  "12.23.0",
+					PackTool:     "pnpm",
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := must(gitxtest.CreateRepoFromYAML(tc.repoYAML, nil))
+			ref := repo.Commits["c1"].String()
+			rcfg := &rebuild.RepoConfig{Repo: gitx.Repo{Repository: repo.Repository, Storer: repo.Storer}, URI: "https://github.com/org/repo"}
+			got, err := inferBuild(rcfg, &tc.vmeta, rebuild.Location{Repo: rcfg.URI, Ref: ref, Dir: tc.dir}, "", ut)
+			if err != nil {
+				t.Fatalf("inferBuild() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want(ref), got); diff != "" {
+				t.Errorf("inferBuild() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
