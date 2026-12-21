@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"path"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/google/oss-rebuild/internal/gitx"
+	"github.com/google/oss-rebuild/internal/glob"
 	"github.com/google/oss-rebuild/internal/semver"
 	"github.com/google/oss-rebuild/internal/uri"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
@@ -34,6 +36,38 @@ func getPackageJSON(tree *git2.Tree, path string) (pkgJSON npmreg.PackageJSON, e
 		return pkgJSON, err
 	}
 	return pkgJSON, json.Unmarshal([]byte(p), &pkgJSON)
+}
+
+// containsWorkspace reports whether rel matches the workspace glob patterns,
+// applying "!" exclusions in order. Patterns rejected by glob.Match (such as
+// multiple "**") are ignored.
+func containsWorkspace(patterns []string, rel string) bool {
+	matched := false
+	for _, p := range patterns {
+		p, neg := strings.CutPrefix(p, "!")
+		p = strings.TrimPrefix(path.Clean(p), "/")
+		if ok, err := glob.Match(p, rel); err == nil && ok {
+			matched = !neg
+		}
+	}
+	return matched
+}
+
+// findWorkspaceRoot returns the nearest ancestor directory of pkgDir whose
+// package.json workspaces include pkgDir ("." for the repo root), or "".
+func findWorkspaceRoot(tree *git2.Tree, pkgDir string) string {
+	pkgDir = path.Clean(pkgDir)
+	if !fs.ValidPath(pkgDir) {
+		return ""
+	}
+	for d := pkgDir; d != "."; {
+		d = path.Dir(d)
+		rel := strings.TrimPrefix(pkgDir, d+"/")
+		if m, err := getPackageJSON(tree, path.Join(d, "package.json")); err == nil && containsWorkspace(m.Workspaces, rel) {
+			return d
+		}
+	}
+	return ""
 }
 
 // Published returns when t's version was uploaded to the registry.
@@ -385,6 +419,7 @@ func inferBuild(rcfg *rebuild.RepoConfig, vmeta *npmreg.NPMVersion, loc rebuild.
 				VersionOverride: versionOverride,
 				RegistryTime:    ut,
 				Location:        loc,
+				WorkspaceRoot:   findWorkspaceRoot(tree, loc.Dir),
 			}
 			if hasBuild {
 				b.Command = "build"

@@ -353,3 +353,27 @@ func TestScriptsTolerateNonStringValues(t *testing.T) {
 		t.Errorf("scripts = %v, want build kept and non-strings as their JSON text", pkg.Scripts)
 	}
 }
+
+func TestWorkspacesUnmarshal(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want Workspaces
+	}{
+		{name: "Array", doc: `{"workspaces":["packages/*","apps/*"]}`, want: Workspaces{"packages/*", "apps/*"}},
+		{name: "Object", doc: `{"workspaces":{"packages":["packages/*"],"nohoist":["**/a"]}}`, want: Workspaces{"packages/*"}},
+		{name: "Null", doc: `{"workspaces":null}`, want: nil},
+		{name: "UnexpectedShape", doc: `{"workspaces":false}`, want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var pkg PackageJSON
+			if err := json.Unmarshal([]byte(tc.doc), &pkg); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, pkg.Workspaces); diff != "" {
+				t.Errorf("Workspaces mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
