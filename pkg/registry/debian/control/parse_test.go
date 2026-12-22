@@ -4,8 +4,12 @@
 package control
 
 import (
+	"bufio"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -125,6 +129,56 @@ RLpmHHG1JOVdOA==
 			}
 			if diff := cmp.Diff(got, tt.expected); diff != "" {
 				t.Errorf("Control file mismatch: diff\n%v", diff)
+			}
+		})
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	readErr := errors.New("read failed")
+	oversized := strings.Repeat("a", bufio.MaxScanTokenSize)
+	tests := []struct {
+		name    string
+		reader  io.Reader
+		wantErr error
+	}{
+		{
+			name:   "EmptyInput",
+			reader: strings.NewReader(""),
+		},
+		{
+			name:   "TruncatedPGPHeader",
+			reader: strings.NewReader("-----BEGIN PGP SIGNED MESSAGE-----\n"),
+		},
+		{
+			name:    "OversizedFirstLine",
+			reader:  strings.NewReader("Source: " + oversized + "\n"),
+			wantErr: bufio.ErrTooLong,
+		},
+		{
+			name:    "OversizedLineAfterPGPHeader",
+			reader:  strings.NewReader("-----BEGIN PGP SIGNED MESSAGE-----\n" + oversized + "\n"),
+			wantErr: bufio.ErrTooLong,
+		},
+		{
+			name:    "OversizedLineMidFile",
+			reader:  strings.NewReader("Format: 1.0\nSource: " + oversized + "\n"),
+			wantErr: bufio.ErrTooLong,
+		},
+		{
+			name:    "ReaderError",
+			reader:  io.MultiReader(strings.NewReader("Format: 1.0\n"), iotest.ErrReader(readErr)),
+			wantErr: readErr,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Parse(tt.reader)
+			if err == nil {
+				t.Fatalf("Parse() = %+v, want error", got)
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Errorf("Parse() error = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}
