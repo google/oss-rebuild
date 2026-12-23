@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -336,5 +337,89 @@ func TestParseManifestRejectsCaseInsensitiveDuplicateAttributes(t *testing.T) {
 
 	if _, err := ParseManifest(strings.NewReader(input)); err == nil {
 		t.Fatal("ParseManifest() error = nil, want duplicate attribute error")
+	}
+}
+
+func TestWriteManifestUTF8ContinuationLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+		want  string
+	}{
+		{
+			name:  "MultibyteUTF8Boundary",
+			key:   "Bundle-Vendor",
+			value: strings.Repeat("a", 55) + "日本語日本語",
+			want: "Manifest-Version: 1.0\r\n" +
+				"Bundle-Vendor: " + strings.Repeat("a", 55) + "\r\n" +
+				" 日本語日本語\r\n" +
+				"\r\n",
+		},
+		{
+			name:  "FourByteRuneAcrossContinuationBoundary",
+			key:   "X",
+			value: strings.Repeat("a", 67) + "😀😀" + strings.Repeat("b", 61) + "😀",
+			want: "Manifest-Version: 1.0\r\n" +
+				"X: " + strings.Repeat("a", 67) + "\r\n" +
+				" 😀😀" + strings.Repeat("b", 61) + "\r\n" +
+				" 😀\r\n" +
+				"\r\n",
+		},
+		{
+			name:  "LongHeaderBeforeMultibyteUTF8",
+			key:   strings.Repeat("A", 68),
+			value: "日本語",
+			want: "Manifest-Version: 1.0\r\n" +
+				strings.Repeat("A", 68) + ": \r\n" +
+				" 日本語\r\n" +
+				"\r\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewManifest()
+			m.MainSection.Set("Manifest-Version", "1.0")
+			m.MainSection.Set(tt.key, tt.value)
+			var buf bytes.Buffer
+			if err := WriteManifest(&buf, m); err != nil {
+				t.Fatalf("WriteManifest() error = %v", err)
+			}
+			got := buf.String()
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("WriteManifest() mismatch (-want +got):\n%s", diff)
+			}
+			for _, line := range strings.Split(got, "\r\n") {
+				if len(line) > 72 {
+					t.Errorf("line exceeds 72 bytes (%d): %q", len(line), line)
+				}
+				if !utf8.ValidString(line) {
+					t.Errorf("line contains invalid UTF-8: %q", line)
+				}
+			}
+			parsed, err := ParseManifest(strings.NewReader(got))
+			if err != nil {
+				t.Fatalf("ParseManifest() round-trip error = %v", err)
+			}
+			gotVal, ok := parsed.MainSection.Get(tt.key)
+			if !ok || gotVal != tt.value {
+				t.Errorf("round-trip %s = %q (%v), want %q", tt.key, gotVal, ok, tt.value)
+			}
+		})
+	}
+}
+
+func TestWriteManifestInvalidUTF8Terminates(t *testing.T) {
+	m := NewManifest()
+	m.MainSection.Set("Manifest-Version", "1.0")
+	m.MainSection.Set("Raw", strings.Repeat("\x80", 150))
+	var buf bytes.Buffer
+	if err := WriteManifest(&buf, m); err != nil {
+		t.Fatalf("WriteManifest() error = %v", err)
+	}
+	for _, line := range strings.Split(buf.String(), "\r\n") {
+		if len(line) > 72 {
+			t.Errorf("line exceeds 72 bytes (%d)", len(line))
+		}
 	}
 }
