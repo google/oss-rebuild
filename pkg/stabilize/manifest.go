@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pkg/errors"
 )
@@ -207,20 +208,27 @@ func writeSection(w io.Writer, section *Section) error {
 	return nil
 }
 
-// writeAttribute splits a line longer than 72 bytes into continuation lines
+// writeAttribute splits a line longer than 72 bytes into continuation lines.
 func writeAttribute(w io.Writer, name, value string) error {
 	sep := ": "
 	remaining := name + sep + value
 	base := len(name) + len(sep)
 	for len(remaining) > 72 {
-		// Find last space before 72 bytes
+		// Find last space before 72 bytes.
 		splitIdx := 71
 		for splitIdx > base && remaining[splitIdx] != ' ' {
 			splitIdx--
 		}
 		if splitIdx == base {
-			// No space found, force split at 71
+			// No space found. Split at or before 72 bytes without breaking a UTF-8 rune.
+			minSplit := max(base-1, 1)
 			splitIdx = 71
+			for splitIdx >= minSplit && !utf8.RuneStart(remaining[splitIdx+1]) {
+				splitIdx--
+			}
+			if splitIdx < minSplit {
+				splitIdx = 71
+			}
 		}
 		if _, err := w.Write([]byte(remaining[:splitIdx+1] + "\r\n")); err != nil {
 			return err
