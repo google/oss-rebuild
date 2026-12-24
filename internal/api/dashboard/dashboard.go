@@ -61,13 +61,14 @@ var (
 	rowsHTML string
 )
 
-// Hardcoded by the page templates, so the package owns the routes.
+// Hardcoded by the page templates or standard conventions, so the package owns the routes.
 const (
 	ThemeCSSPath    = "/theme.css"
 	CSSPath         = "/dashboard.css"
 	FaviconPath     = "/favicon.svg"
 	ChartsJSPath    = "/charts.js"
 	DashboardJSPath = "/dashboard.js"
+	RobotsPath      = "/robots.txt"
 )
 
 // ContentSecurityPolicy locks the read-only dashboard to same-origin assets
@@ -151,8 +152,11 @@ func assetURL(route string) string {
 // assetFuncs let templates link assets.
 var assetFuncs = template.FuncMap{"asset": assetURL}
 
-// RegisterAssets serves the dashboard's stylesheets, script, and icon, and
-// under the webfonts build tag the embedded font files. A request for an
+// Keep crawlers on top-level summary pages rather than deep package and attempt trees.
+const robotsTxt = "User-agent: *\nDisallow: /package/\nDisallow: /attempt/\nDisallow: /session/\n"
+
+// RegisterAssets serves the dashboard's stylesheets, script, icon, robots.txt,
+// and under the webfonts build tag the embedded font files. A request for an
 // asset at its current version may be cached indefinitely, since new content
 // gets a new link. Conditional requests with If-None-Match receive 304.
 func RegisterAssets(mux *http.ServeMux) {
@@ -167,6 +171,10 @@ func RegisterAssets(mux *http.ServeMux) {
 			http.ServeContent(w, r, route, time.Time{}, strings.NewReader(a.content))
 		})
 	}
+	mux.HandleFunc(RobotsPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		http.ServeContent(w, r, RobotsPath, time.Time{}, strings.NewReader(robotsTxt))
+	})
 	registerFonts(mux)
 }
 
