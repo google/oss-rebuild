@@ -134,7 +134,11 @@ func main() {
 	if err := resolveDigests(pinning, recorded); err != nil {
 		log.Fatal(errors.Wrap(err, "resolving digests"))
 	}
-	if err := writeTable(pinning); err != nil {
+	generatedAt := time.Now()
+	if !platform.CibuildwheelPinsGeneratedAt.IsZero() && sameReleases(pinning, platform.CibuildwheelPins) {
+		generatedAt = platform.CibuildwheelPinsGeneratedAt
+	}
+	if err := writeTable(generatedAt, pinning); err != nil {
 		log.Fatal(errors.Wrap(err, "writing table"))
 	}
 	log.Printf("Wrote %d releases to %s", len(pinning), outputFile)
@@ -395,8 +399,8 @@ package platform
 
 import "time"
 
-// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was generated. Releases
-// published after it are missing from the table.
+// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was last updated.
+// Releases published after it may be missing from the table.
 var CibuildwheelPinsGeneratedAt = %s
 
 // CibuildwheelPins lists the cibuildwheel releases that pin a supported x86_64
@@ -404,10 +408,19 @@ var CibuildwheelPinsGeneratedAt = %s
 var CibuildwheelPins = CibuildwheelPinTable{
 `
 
+func sameReleases(a []release, b platform.CibuildwheelPinTable) bool {
+	return slices.EqualFunc(a, b, func(x release, y platform.CibuildwheelRelease) bool {
+		return x.version == y.Version && x.published.Equal(y.Published) && x.commit == y.Commit &&
+			maps.EqualFunc(x.pins, y.Images, func(p pin, q platform.PinnedImage) bool {
+				return p.tag == q.Tag && p.digest == q.Digest
+			})
+	})
+}
+
 // writeTable writes the generated source file atomically.
-func writeTable(releases []release) error {
+func writeTable(generatedAt time.Time, releases []release) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, header, timeLiteral(time.Now()))
+	fmt.Fprintf(&buf, header, timeLiteral(generatedAt))
 	for _, rel := range releases {
 		fmt.Fprintf(&buf, "{\nVersion: %q,\n", rel.version)
 		fmt.Fprintf(&buf, "Published: %s,\n", timeLiteral(rel.published))
