@@ -625,7 +625,7 @@ func inferBaseImage(pins platform.CibuildwheelPinTable, platformTag string, uplo
 		log.Printf("No pin known for %s in cibuildwheel %v from the CI config, falling back to the upload time", repo, cibwSpecs)
 	}
 	if generated := platform.CibuildwheelPinsGeneratedAt; uploaded.After(generated) {
-		log.Printf("The cibuildwheel pin table generated at %s predates the upload, so releases published since are missing from it. Regenerate it with go generate ./pkg/rebuild/pypi/platform", generated.Format(time.RFC3339))
+		log.Printf("The cibuildwheel pin table last updated at %s predates the upload, so releases published since may be missing from it. Regenerate it with go generate ./pkg/rebuild/pypi/platform", generated.Format(time.RFC3339))
 	}
 	// TODO: The upload time stands in for the build time, which PyPI does not
 	// record. A wheel built well before its upload, such as one that waited

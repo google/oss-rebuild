@@ -8,8 +8,8 @@ package platform
 
 import "time"
 
-// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was generated. Releases
-// published after it are missing from the table.
+// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was last updated.
+// Releases published after it may be missing from the table.
 var CibuildwheelPinsGeneratedAt = time.Date(2026, time.December, 24, 21, 16, 36, 0, time.UTC)
 
 // CibuildwheelPins lists the cibuildwheel releases that pin a supported x86_64

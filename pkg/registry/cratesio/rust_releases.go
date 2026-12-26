@@ -8,6 +8,9 @@ package cratesio
 
 // releases lists the Rust releases, newest first.
 var releases = []release{
+	newRelease("1.101.0", "2026-12-24", true),
+	newRelease("1.100.1", "2026-11-27", true),
+	newRelease("1.100.0", "2026-11-12", true),
 	newRelease("1.99.1", "2026-10-15", true),
 	newRelease("1.99.0", "2026-10-01", true),
 	newRelease("1.98.1", "2026-09-03", true),
