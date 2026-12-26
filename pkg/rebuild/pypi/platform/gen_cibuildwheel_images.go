@@ -32,12 +32,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"go/ast"
 	"go/format"
-	"go/parser"
-	"go/token"
 	"io"
-	"io/fs"
 	"log"
 	"maps"
 	"net/http"
@@ -45,7 +41,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -53,6 +48,7 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/google/oss-rebuild/internal/semver"
+	"github.com/google/oss-rebuild/pkg/rebuild/pypi/platform"
 	"github.com/pkg/errors"
 )
 
@@ -69,11 +65,11 @@ const (
 // supportedRepos maps the image repositories that SelectBaseImage returns to
 // the names of their constants.
 var supportedRepos = map[string]string{
-	"quay.io/pypa/manylinux2014_x86_64":  "ImageManylinux2014X86_64",
-	"quay.io/pypa/manylinux_2_28_x86_64": "ImageManylinux2_28X86_64",
-	"quay.io/pypa/manylinux_2_34_x86_64": "ImageManylinux2_34X86_64",
-	"quay.io/pypa/musllinux_1_1_x86_64":  "ImageMusllinux1_1X86_64",
-	"quay.io/pypa/musllinux_1_2_x86_64":  "ImageMusllinux1_2X86_64",
+	platform.ImageManylinux2014X86_64: "ImageManylinux2014X86_64",
+	platform.ImageManylinux2_28X86_64: "ImageManylinux2_28X86_64",
+	platform.ImageManylinux2_34X86_64: "ImageManylinux2_34X86_64",
+	platform.ImageMusllinux1_1X86_64:  "ImageMusllinux1_1X86_64",
+	platform.ImageMusllinux1_2X86_64:  "ImageMusllinux1_2X86_64",
 }
 
 var (
@@ -104,10 +100,7 @@ type pin struct {
 
 func main() {
 	log.SetFlags(0)
-	recorded, err := recordedDigests()
-	if err != nil {
-		log.Fatal(errors.Wrap(err, "reading recorded digests"))
-	}
+	recorded := recordedDigests()
 	releases, err := fetchReleases()
 	if err != nil {
 		log.Fatal(errors.Wrap(err, "listing releases"))
@@ -141,7 +134,11 @@ func main() {
 	if err := resolveDigests(pinning, recorded); err != nil {
 		log.Fatal(errors.Wrap(err, "resolving digests"))
 	}
-	if err := writeTable(pinning); err != nil {
+	generatedAt := time.Now()
+	if !platform.CibuildwheelPinsGeneratedAt.IsZero() && sameReleases(pinning, platform.CibuildwheelPins) {
+		generatedAt = platform.CibuildwheelPinsGeneratedAt
+	}
+	if err := writeTable(generatedAt, pinning); err != nil {
 		log.Fatal(errors.Wrap(err, "writing table"))
 	}
 	log.Printf("Wrote %d releases to %s", len(pinning), outputFile)
@@ -313,73 +310,17 @@ func resolveDigests(releases []release, recorded map[string]string) error {
 }
 
 // recordedDigests returns the digests that the current table records, keyed
-// by tagged reference. It returns nothing if there is no table yet.
-func recordedDigests() (map[string]string, error) {
-	constants := make(map[string]string, len(supportedRepos))
-	for repo, name := range supportedRepos {
-		constants[name] = repo
-	}
-	f, err := parser.ParseFile(token.NewFileSet(), outputFile, nil, parser.SkipObjectResolution)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, errors.Wrapf(err, "parsing %s", outputFile)
-	}
+// by tagged reference.
+func recordedDigests() map[string]string {
 	digests := make(map[string]string)
-	// NOTE: The table is written by writeTable, so every pin is a key-value
-	// pair of an image constant and a literal with string fields.
-	ast.Inspect(f, func(n ast.Node) bool {
-		kv, ok := n.(*ast.KeyValueExpr)
-		if !ok {
-			return true
-		}
-		key, ok := kv.Key.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		repo, ok := constants[key.Name]
-		if !ok {
-			return true
-		}
-		if tag, digest := pinFields(kv.Value); tag != "" && digest != "" {
-			digests[repo+":"+tag] = digest
-		}
-		return false
-	})
-	return digests, nil
-}
-
-// pinFields returns the Tag and Digest fields of a pin literal.
-func pinFields(expr ast.Expr) (tag, digest string) {
-	lit, ok := expr.(*ast.CompositeLit)
-	if !ok {
-		return "", ""
-	}
-	for _, elt := range lit.Elts {
-		field, ok := elt.(*ast.KeyValueExpr)
-		if !ok {
-			continue
-		}
-		name, ok := field.Key.(*ast.Ident)
-		if !ok {
-			continue
-		}
-		value, ok := field.Value.(*ast.BasicLit)
-		if !ok {
-			continue
-		}
-		unquoted, err := strconv.Unquote(value.Value)
-		if err != nil {
-			continue
-		}
-		switch name.Name {
-		case "Tag":
-			tag = unquoted
-		case "Digest":
-			digest = unquoted
+	for _, rel := range platform.CibuildwheelPins {
+		for repo, img := range rel.Images {
+			if img.Tag != "" && img.Digest != "" {
+				digests[repo+":"+img.Tag] = img.Digest
+			}
 		}
 	}
-	return tag, digest
+	return digests
 }
 
 // resolveDigest returns the manifest digest of an active tag in a quay.io
@@ -458,8 +399,8 @@ package platform
 
 import "time"
 
-// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was generated. Releases
-// published after it are missing from the table.
+// CibuildwheelPinsGeneratedAt is when CibuildwheelPins was last updated.
+// Releases published after it may be missing from the table.
 var CibuildwheelPinsGeneratedAt = %s
 
 // CibuildwheelPins lists the cibuildwheel releases that pin a supported x86_64
@@ -467,10 +408,19 @@ var CibuildwheelPinsGeneratedAt = %s
 var CibuildwheelPins = CibuildwheelPinTable{
 `
 
+func sameReleases(a []release, b platform.CibuildwheelPinTable) bool {
+	return slices.EqualFunc(a, b, func(x release, y platform.CibuildwheelRelease) bool {
+		return x.version == y.Version && x.published.Equal(y.Published) && x.commit == y.Commit &&
+			maps.EqualFunc(x.pins, y.Images, func(p pin, q platform.PinnedImage) bool {
+				return p.tag == q.Tag && p.digest == q.Digest
+			})
+	})
+}
+
 // writeTable writes the generated source file atomically.
-func writeTable(releases []release) error {
+func writeTable(generatedAt time.Time, releases []release) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, header, timeLiteral(time.Now()))
+	fmt.Fprintf(&buf, header, timeLiteral(generatedAt))
 	for _, rel := range releases {
 		fmt.Fprintf(&buf, "{\nVersion: %q,\n", rel.version)
 		fmt.Fprintf(&buf, "Published: %s,\n", timeLiteral(rel.published))
