@@ -24,6 +24,7 @@ func TestStableWheelRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		input          []*archive.ZipEntry
+		extra          []Stabilizer
 		wantRecordPath string // empty = expect no RECORD in output
 		wantRecord     string
 	}{
@@ -40,7 +41,7 @@ func TestStableWheelRecord(t *testing.T) {
 				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/WHEEL"}, Body: wheel},
 				{FileHeader: &zip.FileHeader{Name: "pkg/b.py"}, Body: bPy},
 				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
-				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("stale,sha256=XXX,99\n")},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=XXX,99\n")},
 			},
 			wantRecordPath: "pkg-1.0.dist-info/RECORD",
 			wantRecord: "pkg-1.0.dist-info/METADATA,sha256=gvqVnixuRLh5zPiHSC2d2-Dk89UQwBUeOusKBd1BqIA,16\n" +
@@ -64,7 +65,7 @@ func TestStableWheelRecord(t *testing.T) {
 			input: []*archive.ZipEntry{
 				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
 				{FileHeader: &zip.FileHeader{Name: "pkg/b.py"}, Body: bPy},
-				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("seed\r\n")},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/b.py,sha256=X,1\r\npkg/a.py,sha256=Y,1\r\npkg-1.0.dist-info/RECORD,,\r\n")},
 			},
 			wantRecordPath: "pkg-1.0.dist-info/RECORD",
 			wantRecord: "pkg/a.py,sha256=dxgk3kIodkL6D74LVouAzDKQ4pt9PNbvvHsbjrEDewQ,6\n" +
@@ -100,11 +101,80 @@ func TestStableWheelRecord(t *testing.T) {
 			input: []*archive.ZipEntry{
 				{FileHeader: &zip.FileHeader{Name: "pkg/z.py"}, Body: bPy},
 				{FileHeader: &zip.FileHeader{Name: "pkg/a,b.py"}, Body: commaPy},
-				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: nil},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("\"pkg/a,b.py\",sha256=X,1\n")},
 			},
 			wantRecordPath: "pkg-1.0.dist-info/RECORD",
 			wantRecord: "\"pkg/a,b.py\",sha256=DcHOMGvJkogcR6NcEfJFjhF_vIfwoLCTZkYCurlCyso,10\n" +
 				"pkg/z.py,sha256=_X2n133q0-hx2JPbRU34B8coLBIdH_ZW47KETAnJy_A,6\n" +
+				"pkg-1.0.dist-info/RECORD,,\n",
+		},
+		{
+			name: "skips RECORD with path absent from archive",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=X,1\nother/__init__.py,,\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/a.py,sha256=X,1\nother/__init__.py,,\n",
+		},
+		{
+			name: "skips RECORD listing a directory entry",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/"}},
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/,,\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/,,\n",
+		},
+		{
+			name: "skips RECORD with bare CR line break",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=abc\rother.py,\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/a.py,sha256=abc\rother.py,\n",
+		},
+		{
+			name: "skips RECORD with non-ASCII Python line break",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=abc\u0085other.py,\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/a.py,sha256=abc\u0085other.py,\n",
+		},
+		{
+			name: "skips RECORD with malformed CSV",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=X\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/a.py,sha256=X\n",
+		},
+		{
+			name: "skips RECORD with invalid UTF-8",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,\xff,1\n")},
+			},
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord:     "pkg/a.py,\xff,1\n",
+		},
+		{
+			name: "rewrites RECORD when an earlier pass excludes a listed member",
+			input: []*archive.ZipEntry{
+				{FileHeader: &zip.FileHeader{Name: "pkg/a.py"}, Body: aPy},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/AUTHORS"}, Body: []byte("alice")},
+				{FileHeader: &zip.FileHeader{Name: "pkg-1.0.dist-info/RECORD"}, Body: []byte("pkg/a.py,sha256=X,1\npkg-1.0.dist-info/AUTHORS,sha256=Y,5\npkg-1.0.dist-info/RECORD,,\n")},
+			},
+			extra: must(CreateCustomStabilizers([]CustomStabilizerEntry{
+				{Config: CustomStabilizerConfigOneOf{ExcludePath: &ExcludePath{Paths: []string{"*/AUTHORS"}}}, Reason: "test"},
+			}, archive.ZipFormat)),
+			wantRecordPath: "pkg-1.0.dist-info/RECORD",
+			wantRecord: "pkg/a.py,sha256=dxgk3kIodkL6D74LVouAzDKQ4pt9PNbvvHsbjrEDewQ,6\n" +
 				"pkg-1.0.dist-info/RECORD,,\n",
 		},
 	} {
@@ -118,7 +188,8 @@ func TestStableWheelRecord(t *testing.T) {
 
 			var out bytes.Buffer
 			zr := must(zip.NewReader(bytes.NewReader(in.Bytes()), int64(in.Len())))
-			orDie(StabilizeZip(zr, zip.NewWriter(&out), NewContext(archive.ZipFormat).WithStabilizers([]Stabilizer{StableWheelRecord})))
+			stabs := append([]Stabilizer{StableWheelRecord}, tc.extra...)
+			orDie(StabilizeZip(zr, zip.NewWriter(&out), NewContext(archive.ZipFormat).WithStabilizers(stabs)))
 
 			zrOut := must(zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len())))
 			bodies := make(map[string][]byte, len(zrOut.File))
