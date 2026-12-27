@@ -7,9 +7,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
+	"io/fs"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/oss-rebuild/pkg/archive"
 )
 
@@ -97,6 +99,53 @@ func TestStabilizeZip(t *testing.T) {
 				) {
 					t.Fatalf("StabilizeZip(%v) = %v, want %v", tc.test, got, tc.expected)
 				}
+			}
+		})
+	}
+}
+
+func TestStableZipFileMode(t *testing.T) {
+	type result struct {
+		CreatorOS uint16
+		Attrs     uint32
+		Mode      fs.FileMode
+	}
+	regular := result{CreatorOS: 3, Attrs: 0o100777 << 16, Mode: 0o777}
+	dir := result{CreatorOS: 3, Attrs: 0o040777<<16 | 0x10, Mode: fs.ModeDir | 0o777}
+	for _, tc := range []struct {
+		name      string
+		entry     string
+		creatorOS uint16
+		attrs     uint32
+		want      result
+	}{
+		{name: "UnixRegular", entry: "f", creatorOS: 3, attrs: 0o100644 << 16, want: regular},
+		{name: "UnixExecutable", entry: "f", creatorOS: 3, attrs: 0o100755 << 16, want: regular},
+		{name: "MacOSRegular", entry: "f", creatorOS: 19, attrs: 0o100644 << 16, want: regular},
+		{name: "FATZeroUpper", entry: "f", creatorOS: 0, attrs: 0x21, want: regular},
+		{name: "FATWindowsPython", entry: "f", creatorOS: 0, attrs: 0o100666 << 16, want: regular},
+		{name: "MissingFileType", entry: "f", creatorOS: 0, attrs: 0o644 << 16, want: regular},
+		{name: "UnixDir", entry: "d/", creatorOS: 3, attrs: 0o040755<<16 | 0x10, want: dir},
+		{name: "FATDir", entry: "d/", creatorOS: 0, attrs: 0x10, want: dir},
+		{name: "Symlink", entry: "l", creatorOS: 3, attrs: 0o120755 << 16, want: result{CreatorOS: 3, Attrs: 0o120777 << 16, Mode: fs.ModeSymlink | 0o777}},
+		{name: "FATSymlinkUpperBits", entry: "l", creatorOS: 0, attrs: 0o120777 << 16, want: result{CreatorOS: 3, Attrs: 0o120777 << 16, Mode: fs.ModeSymlink | 0o777}},
+		{name: "NamedPipe", entry: "p", creatorOS: 3, attrs: 0o010644 << 16, want: result{CreatorOS: 3, Attrs: 0o010777 << 16, Mode: fs.ModeNamedPipe | 0o777}},
+		{name: "Setuid", entry: "f", creatorOS: 3, attrs: 0o104755 << 16, want: result{CreatorOS: 3, Attrs: 0o104777 << 16, Mode: fs.ModeSetuid | 0o777}},
+		{name: "Setgid", entry: "f", creatorOS: 3, attrs: 0o102644 << 16, want: result{CreatorOS: 3, Attrs: 0o102777 << 16, Mode: fs.ModeSetgid | 0o777}},
+		{name: "Sticky", entry: "f", creatorOS: 3, attrs: 0o101755 << 16, want: result{CreatorOS: 3, Attrs: 0o101777 << 16, Mode: fs.ModeSticky | 0o777}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var in, out bytes.Buffer
+			zw := zip.NewWriter(&in)
+			must(zw.CreateHeader(&zip.FileHeader{Name: tc.entry, CreatorVersion: tc.creatorOS<<8 | 30, ExternalAttrs: tc.attrs}))
+			orDie(zw.Close())
+			zr := must(zip.NewReader(bytes.NewReader(in.Bytes()), int64(in.Len())))
+			orDie(StabilizeZip(zr, zip.NewWriter(&out), NewContext(archive.ZipFormat).WithStabilizers([]Stabilizer{StableZipFileMode})))
+			zrOut := must(zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len())))
+			fh := zrOut.File[0].FileHeader
+			got := result{CreatorOS: fh.CreatorVersion >> 8, Attrs: fh.ExternalAttrs, Mode: fh.Mode()}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("header mode mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
