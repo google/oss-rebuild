@@ -4,9 +4,11 @@
 package stabilize
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -118,6 +120,9 @@ func stripSpecPath(spec string) string {
 // NOTE: Runs at StageFinalize as any earlier stabilizer that altered an entry's
 // content or membership would render the RECORD inaccurate. This is notably
 // the case for custom stabilizers which often exclude paths from the package.
+//
+// NOTE: Skips stabilization if RECORD is malformed, oddly encoded, or lists a
+// path missing from the archive before earlier passes' changes.
 var StableWheelRecord = Stabilizer{
 	Name: "wheel-record",
 }.WithFn(ZipArchiveFn(func(mr *archive.MutableZipReader) {
@@ -129,6 +134,15 @@ var StableWheelRecord = Stabilizer{
 		}
 	}
 	if record == nil {
+		return
+	}
+	rc, err := record.File.Open()
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !validRecordPaths(raw, mr.Reader.File) {
 		return
 	}
 	type rec struct {
@@ -163,6 +177,42 @@ var StableWheelRecord = Stabilizer{
 	fmt.Fprintf(&buf, "%s,,\n", csvQuote(record.Name))
 	record.SetContent(buf.Bytes())
 })).WithOrdering(StageFinalize)
+
+// pythonLineBreaks lists Python str.splitlines boundaries other than '\n'
+// after collapsing "\r\n", since pip calls splitlines before parsing RECORD CSV.
+// https://docs.python.org/3/library/stdtypes.html#str.splitlines
+// NOTE: Use \u0085 rather than \x85 because strings.ContainsAny matches runes.
+const pythonLineBreaks = "\r\x0b\x0c\x1c\x1d\x1e\u0085\u2028\u2029"
+
+// validRecordPaths reports whether raw is a 3-column UTF-8 CSV whose paths all
+// match non-directory entries in orig.
+func validRecordPaths(raw []byte, orig []*zip.File) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if strings.ContainsAny(text, pythonLineBreaks) {
+		return false
+	}
+	r := csv.NewReader(strings.NewReader(text))
+	r.FieldsPerRecord = 3
+	rows, err := r.ReadAll()
+	if err != nil {
+		return false
+	}
+	members := make(map[string]bool, len(orig))
+	for _, f := range orig {
+		if !strings.HasSuffix(f.Name, "/") {
+			members[f.Name] = true
+		}
+	}
+	for _, row := range rows {
+		if !members[row[0]] {
+			return false
+		}
+	}
+	return true
+}
 
 // csvQuote returns s minimally quoted per PEP 376.
 func csvQuote(s string) string {
