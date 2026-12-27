@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -22,7 +21,7 @@ import (
 // -rw-r--r-- 0 0            5 1970-01-01 00:00:00.000000 file.txt
 func formatTarListing(h *tar.Header) string {
 	return fmt.Sprintf("%-10s %d %d %12d %-26s %s\n",
-		os.FileMode(h.Mode).String(),
+		h.FileInfo().Mode().String(),
 		h.Uid,
 		h.Gid,
 		h.Size,
