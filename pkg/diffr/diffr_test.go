@@ -291,6 +291,54 @@ func TestDiff(t *testing.T) {
 }`,
 		},
 		{
+			name:        "tar_mode_diff",
+			description: "TAR with special mode bits and non-regular entries should show them in file list diff",
+			left: func() ([]byte, error) {
+				return createTar([]archive.TarEntry{
+					{Header: &tar.Header{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0755}},
+					{Header: &tar.Header{Name: "bin/suid", Typeflag: tar.TypeReg, Size: 5, Mode: 0755}, Body: []byte("hello")},
+					{Header: &tar.Header{Name: "bin/sgid", Typeflag: tar.TypeReg, Size: 5, Mode: 0755}, Body: []byte("hello")},
+					{Header: &tar.Header{Name: "bin/link", Typeflag: tar.TypeSymlink, Mode: 0777, Linkname: "suid"}},
+					{Header: &tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 0777}},
+				})
+			},
+			right: func() ([]byte, error) {
+				return createTar([]archive.TarEntry{
+					{Header: &tar.Header{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0755}},
+					{Header: &tar.Header{Name: "bin/suid", Typeflag: tar.TypeReg, Size: 5, Mode: 04755}, Body: []byte("hello")},
+					{Header: &tar.Header{Name: "bin/sgid", Typeflag: tar.TypeReg, Size: 5, Mode: 02755}, Body: []byte("hello")},
+					{Header: &tar.Header{Name: "bin/link", Typeflag: tar.TypeSymlink, Mode: 0777, Linkname: "suid"}},
+					{Header: &tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777}},
+				})
+			},
+			leftName:  "archive.tar",
+			rightName: "archive.tar",
+			expectTextDiff: `--- archive.tar
++++ archive.tar
+├── file list
+│ @@ -1,5 +1,5 @@
+│  drwxr-xr-x 0 0            0 1970-01-01 00:00:00.000000 bin/
+│ --rwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/suid
+│ --rwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/sgid
+│ +urwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/suid
+│ +grwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/sgid
+│  Lrwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 bin/link
+│ -drwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 tmp/
+│ +dtrwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 tmp/
+`,
+			expectJSONDiff: `{
+  "source1": "archive.tar",
+  "source2": "archive.tar",
+  "details": [
+    {
+      "source1": "file list",
+      "source2": "file list",
+      "unified_diff": "@@ -1,5 +1,5 @@\n drwxr-xr-x 0 0            0 1970-01-01 00:00:00.000000 bin/\n--rwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/suid\n--rwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/sgid\n+urwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/suid\n+grwxr-xr-x 0 0            5 1970-01-01 00:00:00.000000 bin/sgid\n Lrwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 bin/link\n-drwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 tmp/\n+dtrwxrwxrwx 0 0            0 1970-01-01 00:00:00.000000 tmp/\n"
+    }
+  ]
+}`,
+		},
+		{
 			name:        "tar_with_file_added_in_middle",
 			description: "TAR with file added in middle should preserve original order",
 			left: func() ([]byte, error) {
