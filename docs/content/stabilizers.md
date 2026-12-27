@@ -83,7 +83,7 @@ timestamps that frequently differ between build environments.
 
 - **tar-file-order**: Sorts archive entries alphabetically by filename
 - **tar-time**: Sets ModTime and AccessTime to Unix epoch, forces PAX format
-- **tar-file-mode**: Sets file mode to 0777 (full permissions)
+- **tar-file-mode**: Sets permission bits to 0777 while preserving setuid, setgid, and sticky bits
 - **tar-owners**: Zeros Uid, Gid, Uname, and Gname fields
 - **tar-xattrs**: Clears extended attributes (Xattrs) and PAX records
 - **tar-device-number**: Zeros Devmajor and Devminor fields

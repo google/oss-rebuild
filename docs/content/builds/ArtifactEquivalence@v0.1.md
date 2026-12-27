@@ -192,7 +192,7 @@ process:
     - ModTime and AccessTime to the UNIX epoch
     - Uid and Gid of 0
     - Empty Uname and Gname
-    - Mode 0777
+    - Mode 0777 (preserving setuid, setgid, and sticky bits)
 1.  Sort the tar entries by filename
 1.  Write the entries to a new file
 

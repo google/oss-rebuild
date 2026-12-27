@@ -54,6 +54,25 @@ func TestStabilizeTar(t *testing.T) {
 			},
 		},
 		{
+			test: "file-mode",
+			input: []*archive.TarEntry{
+				{Header: &tar.Header{Name: "exec", Typeflag: tar.TypeReg, Mode: 0755}},
+				{Header: &tar.Header{Name: "sgid", Typeflag: tar.TypeReg, Mode: 02644}},
+				{Header: &tar.Header{Name: "sticky", Typeflag: tar.TypeReg, Mode: 01755}},
+				{Header: &tar.Header{Name: "suid", Typeflag: tar.TypeReg, Mode: 04755}},
+				{Header: &tar.Header{Name: "typed", Typeflag: tar.TypeReg, Mode: 0100644}},
+				{Header: &tar.Header{Name: "typed-suid", Typeflag: tar.TypeReg, Mode: 0104644}},
+			},
+			expected: []*archive.TarEntry{
+				{Header: &tar.Header{Name: "exec", Typeflag: tar.TypeReg, Mode: 0777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+				{Header: &tar.Header{Name: "sgid", Typeflag: tar.TypeReg, Mode: 02777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+				{Header: &tar.Header{Name: "sticky", Typeflag: tar.TypeReg, Mode: 01777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+				{Header: &tar.Header{Name: "suid", Typeflag: tar.TypeReg, Mode: 04777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+				{Header: &tar.Header{Name: "typed", Typeflag: tar.TypeReg, Mode: 0777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+				{Header: &tar.Header{Name: "typed-suid", Typeflag: tar.TypeReg, Mode: 04777, ModTime: epoch, AccessTime: epoch, PAXRecords: map[string]string{"atime": "0"}, Format: tar.FormatPAX}, Body: []byte{}},
+			},
+		},
+		{
 			test: "duplicate-paths",
 			input: []*archive.TarEntry{
 				{Header: &tar.Header{Name: "m", Typeflag: tar.TypeReg, Size: 1, Mode: 0644}, Body: []byte("1")},
