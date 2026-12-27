@@ -74,11 +74,17 @@ var StableTarTime = Stabilizer{
 	e.Format = tar.FormatPAX
 }))
 
-// StableTarFileMode sets file mode to default permissions.
+// POSIX mode bits for setuid (04000), setgid (02000), and sticky (01000).
+// https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html
+const tarSpecialModeBits = 0o7000
+
+// StableTarFileMode sets permission bits to 0777 while preserving setuid, setgid, and sticky bits.
 var StableTarFileMode = Stabilizer{
 	Name: "tar-file-mode",
 }.WithFn(TarEntryFn(func(e *archive.TarEntry) {
-	e.Mode = int64(fs.ModePerm)
+	// NOTE: Drop file-type bits outside 07777 (such as S_IFREG) since tar
+	// encodes entry type in Typeflag.
+	e.Mode = (e.Mode & tarSpecialModeBits) | int64(fs.ModePerm)
 }))
 
 // StableTarOwners clears owner information.
