@@ -5,6 +5,7 @@ package stabilize
 
 import (
 	"archive/zip"
+	"io/fs"
 	"slices"
 	"strings"
 	"time"
@@ -85,12 +86,18 @@ var StableZipFileEncoding = Stabilizer{
 	zf.NonUTF8 = false
 }))
 
-// StableZipFileMode clears creator version and external attributes.
+// UNIX host compatibility code for the upper byte of ZIP CreatorVersion.
+// https://github.com/golang/go/blob/go1.27.4/src/archive/zip/struct.go#L53
+const zipCreatorUnix = 3
+
+// StableZipFileMode resets creator and external attributes to defaults.
 var StableZipFileMode = Stabilizer{
 	Name: "zip-file-mode",
 }.WithFn(ZipEntryFn(func(zf *archive.MutableZipFile) {
-	zf.CreatorVersion = 0
-	zf.ExternalAttrs = 0
+	// NOTE: Set Unix creator OS before calling Mode so the upper 16 bits of
+	// ExternalAttrs are always read, matching extractors that ignore creator OS.
+	zf.CreatorVersion = zipCreatorUnix << 8
+	zf.SetMode(zf.Mode() | fs.ModePerm)
 }))
 
 // StableZipMisc clears miscellaneous metadata fields.

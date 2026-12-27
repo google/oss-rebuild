@@ -98,7 +98,7 @@ data that frequently differ from system to system.
 - **zip-compression**: Sets compression method to Store (no compression)
 - **zip-data-descriptor**: Clears data descriptor flag and related size/CRC fields
 - **zip-file-encoding**: Sets NonUTF8 flag to false
-- **zip-file-mode**: Zeros CreatorVersion and ExternalAttrs fields
+- **zip-file-mode**: Sets creator OS to Unix with 0777 permissions while preserving file type, setuid, setgid, and sticky bits
 - **zip-misc**: Clears Comment, ReaderVersion, Extra, and other miscellaneous flags
 
 ### GZIP
