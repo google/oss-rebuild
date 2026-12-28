@@ -22,6 +22,7 @@ import (
 	"github.com/google/oss-rebuild/internal/marquee"
 	"github.com/google/oss-rebuild/pkg/attestation"
 	"github.com/google/oss-rebuild/pkg/kmsdsse"
+	npmrb "github.com/google/oss-rebuild/pkg/rebuild/npm"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	"github.com/pkg/errors"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
@@ -66,6 +67,23 @@ func writeIndentedJson(out io.Writer, b []byte) error {
 	return nil
 }
 
+// guessArtifact infers the artifact name from the target alone, without querying the registry.
+func guessArtifact(t rebuild.Target) (string, error) {
+	// TODO: Maybe use meta.GuessEcosystem? The downside is that's not hermetic.
+	switch t.Ecosystem {
+	case rebuild.CratesIO:
+		return fmt.Sprintf("%s-%s.crate", t.Package, t.Version), nil
+	case rebuild.PyPI:
+		return fmt.Sprintf("%s-%s-py3-none-any.whl", strings.ReplaceAll(t.Package, "-", "_"), t.Version), nil
+	case rebuild.NPM:
+		return npmrb.ArtifactName(t), nil
+	case rebuild.OCI:
+		return "", errors.Errorf("%s artifact inference not implemented", t.Ecosystem)
+	default:
+		return "", errors.Errorf("Unsupported ecosystem: \"%s\"", t.Ecosystem)
+	}
+}
+
 var getCmd = &cobra.Command{
 	Use:   "get <ecosystem> <package> <version> [<artifact>] [-output=summary|bundle|payload|dockerfile|build|steps]",
 	Short: "Get rebuild attestation for a specific artifact.",
@@ -84,36 +102,20 @@ The ecosystem is one of npm, pypi, or cratesio. For npm the artifact is the <pac
 		if len(args) > 4 {
 			return errors.New("Too many arguments")
 		}
-		var t rebuild.Target
-		{
-			ecosystem := rebuild.Ecosystem(args[0])
-			pkg := args[1]
-			version := args[2]
-			var artifact string
-			if len(args) < 4 {
-				// TODO: Maybe use meta.GuessEcosystem? The downside is that's not hermetic.
-				switch ecosystem {
-				case rebuild.CratesIO:
-					artifact = fmt.Sprintf("%s-%s.crate", pkg, version)
-				case rebuild.PyPI:
-					artifact = fmt.Sprintf("%s-%s-py3-none-any.whl", strings.ReplaceAll(pkg, "-", "_"), version)
-				case rebuild.NPM:
-					artifact = fmt.Sprintf("%s-%s.tgz", pkg, version)
-				case rebuild.OCI:
-					return errors.Errorf("%s artifact inference not implemented", ecosystem)
-				default:
-					return errors.Errorf("Unsupported ecosystem: \"%s\"", ecosystem)
-				}
-				fmt.Fprintln(cmd.OutOrStderr(), yellow("NOTE:"), white(fmt.Sprintf(" artifact is being inferred as \"%s\"", artifact)))
-			} else {
-				artifact = args[3]
+		t := rebuild.Target{
+			Ecosystem: rebuild.Ecosystem(args[0]),
+			Package:   args[1],
+			Version:   args[2],
+		}
+		if len(args) < 4 {
+			artifact, err := guessArtifact(t)
+			if err != nil {
+				return err
 			}
-			t = rebuild.Target{
-				Ecosystem: ecosystem,
-				Package:   pkg,
-				Version:   version,
-				Artifact:  artifact,
-			}
+			t.Artifact = artifact
+			fmt.Fprintln(cmd.OutOrStderr(), yellow("NOTE:"), white(fmt.Sprintf(" artifact is being inferred as \"%s\"", t.Artifact)))
+		} else {
+			t.Artifact = args[3]
 		}
 		var bundle *attestation.Bundle
 		var bundleBytes []byte
