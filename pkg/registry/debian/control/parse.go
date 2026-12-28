@@ -70,11 +70,19 @@ type ControlFile struct {
 func Parse(r io.Reader) (*ControlFile, error) {
 	b := bufio.NewScanner(r)
 	if !b.Scan() {
+		if err := b.Err(); err != nil {
+			return nil, errors.Wrap(err, "scanning control file")
+		}
 		return nil, errors.New("failed to scan .dsc file")
 	}
 	// Skip PGP signature header.
 	if strings.HasPrefix(b.Text(), "-----BEGIN PGP SIGNED MESSAGE-----") {
-		b.Scan()
+		if !b.Scan() {
+			if err := b.Err(); err != nil {
+				return nil, errors.Wrap(err, "scanning control file")
+			}
+			return nil, errors.New("unexpected EOF after PGP header")
+		}
 	}
 	d := ControlFile{}
 	stanza := ControlStanza{Fields: map[string]Value{}}
@@ -120,11 +128,13 @@ func Parse(r io.Reader) (*ControlFile, error) {
 			break
 		}
 	}
+	if err := b.Err(); err != nil {
+		return nil, errors.Wrap(err, "scanning control file")
+	}
 	// Add the final stanza if it's not empty.
 	if len(stanza.Fields) > 0 {
 		d.Stanzas = append(d.Stanzas, stanza)
 	}
-
 	return &d, nil
 }
 
