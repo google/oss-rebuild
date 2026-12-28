@@ -14,4 +14,4 @@ param() {
 umask 077
 install -d -m 0700 /root/.ssh
 param mvm_ssh_authorized_key | base64 -d > /root/.ssh/authorized_keys
-param mvm_ssh_host_key | base64 -d > /etc/ssh/ssh_host_ed25519_key
+param mvm_ssh_host_key | base64 -d > /etc/ssh/ssh_host_ecdsa_key

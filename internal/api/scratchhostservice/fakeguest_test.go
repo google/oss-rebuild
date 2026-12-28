@@ -6,7 +6,8 @@ package scratchhostservice
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -196,7 +197,7 @@ func bootGuest(n *guestNet, cmdline string, halted <-chan struct{}) (*fakeGuest,
 	if pem, ok := params["mvm_ssh_host_key"]; ok {
 		hostKey, err = ssh.ParsePrivateKey(pem)
 	} else {
-		_, priv, gerr := ed25519.GenerateKey(rand.Reader)
+		priv, gerr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if gerr != nil {
 			return nil, gerr
 		}
@@ -206,12 +207,15 @@ func bootGuest(n *guestNet, cmdline string, halted <-chan struct{}) (*fakeGuest,
 		return nil, errors.Wrap(err, "host key")
 	}
 	g := &fakeGuest{net: n, cmdline: cmdline, halted: halted, scopes: map[string]context.CancelFunc{}, killed: map[string]bool{}}
-	g.config = &ssh.ServerConfig{PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-		if bytes.Equal(key.Marshal(), authorized.Marshal()) {
-			return nil, nil
-		}
-		return nil, errors.New("not the authorized key")
-	}}
+	g.config = &ssh.ServerConfig{
+		Config: ssh.Config{KeyExchanges: []string{ssh.KeyExchangeECDHP384}}, // matches 10-microvm.conf
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if bytes.Equal(key.Marshal(), authorized.Marshal()) {
+				return nil, nil
+			}
+			return nil, errors.New("not the authorized key")
+		},
+	}
 	g.config.AddHostKey(hostKey)
 	if halted != nil {
 		go func() {

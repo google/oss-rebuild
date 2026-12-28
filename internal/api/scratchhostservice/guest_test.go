@@ -70,7 +70,7 @@ func TestQEMUArgv(t *testing.T) {
 		"-display", "none",
 		"-kernel", "/golden/vmlinuz",
 		"-initrd", "/golden/initrd.img",
-		"-append", "root=/dev/vda rw rootfstype=ext4 console=ttyS0 reboot=t panic=-1 random.trust_cpu=on 8250.nr_uarts=1 i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd net.ifnames=0 mvm_ip=10.200.0.3 mvm_gw=10.200.0.1 mvm_prefix=24 mvm_mtu=1460 mvm_dns=169.254.169.254 mvm_name=guest mvm_ssh_authorized_key=c3NoLWVkMjU1MTkgQUFBQQ== mvm_ssh_host_key=a2V5",
+		"-append", "root=/dev/vda rw rootfstype=ext4 console=ttyS0 reboot=t panic=-1 random.trust_cpu=on 8250.nr_uarts=1 i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd net.ifnames=0 mvm_ip=10.200.0.3 mvm_gw=10.200.0.1 mvm_prefix=24 mvm_mtu=1460 mvm_dns=169.254.169.254 mvm_name=guest mvm_ssh_authorized_key=ZWNkc2Etc2hhMi1uaXN0cDM4NCBBQUFB mvm_ssh_host_key=a2V5",
 		"-drive", "id=root,file=/var/lib/scratch-host/guest/1/root.qcow2,format=qcow2,if=none,cache=unsafe,aio=threads",
 		"-device", "virtio-blk-device,drive=root",
 		"-drive", "id=scratch,file=/var/lib/scratch-host/guest/1/scratch.qcow2,format=qcow2,if=none,cache=unsafe,aio=threads",
@@ -81,7 +81,28 @@ func TestQEMUArgv(t *testing.T) {
 		"-device", "virtio-balloon-device,free-page-reporting=on",
 		"-serial", "file:/var/lib/scratch-host/guest/1/console.log",
 	}
-	if diff := cmp.Diff(want, qemuArgv("qemu-system-x86_64", cfg, l, guestNet, 1, GuestCredential{AuthorizedKey: []byte("ssh-ed25519 AAAA"), HostKey: []byte("key")})); diff != "" {
+	if diff := cmp.Diff(want, qemuArgv("qemu-system-x86_64", cfg, l, guestNet, 1, GuestCredential{AuthorizedKey: []byte("ecdsa-sha2-nistp384 AAAA"), HostKey: []byte("key")})); diff != "" {
 		t.Errorf("qemuArgv mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestKernelCmdlineFitsX86Limit(t *testing.T) {
+	// Linux x86 COMMAND_LINE_SIZE is 2048 bytes including NUL (arch/x86/include/asm/setup.h).
+	const maxCmdline = 2047
+	guestNet, err := GuestNetFor(netip.MustParsePrefix("10.200.0.0/24"), 1)
+	if err != nil {
+		t.Fatalf("GuestNetFor: %v", err)
+	}
+	d, err := NewSSHDialer(SSHConfig{User: "root", Port: 22})
+	if err != nil {
+		t.Fatalf("NewSSHDialer: %v", err)
+	}
+	cred, err := d.GuestCredential(guestNet.IPs[0].String())
+	if err != nil {
+		t.Fatalf("GuestCredential: %v", err)
+	}
+	cfg := GuestConfig{DNS: "169.254.169.254", MTU: 1460}
+	if got := len(kernelCmdline(cfg, guestNet, 0, cred)); got > maxCmdline {
+		t.Errorf("len(kernelCmdline) = %d, want <= %d", got, maxCmdline)
 	}
 }
