@@ -23,6 +23,7 @@ func TestGemBuildStrategies(t *testing.T) {
 		target   rebuild.Target
 		buildEnv rebuild.BuildEnv
 		want     rebuild.Instructions
+		wantErr  bool
 	}{
 		{
 			name: "basic gem build with ruby version",
@@ -200,13 +201,31 @@ rm -f /tmp/ruby.tar.gz`,
 				OutputPath: "the_dir/example-1.0.0.gem",
 			},
 		},
+		{
+			name: "InvalidRubygemsVersion",
+			strategy: &GemBuild{
+				Location:        defaultLocation,
+				RubyVersion:     "4.0.7",
+				RubygemsVersion: "4.1.0; echo untrusted",
+			},
+			target: rebuild.Target{
+				Ecosystem: rebuild.RubyGems,
+				Package:   "example",
+				Version:   "1.0.0",
+				Artifact:  "example-1.0.0.gem",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.strategy.GenerateFor(tc.target, tc.buildEnv)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("GenerateFor() error = %v, wantErr %v", err, tc.wantErr)
+			}
 			if err != nil {
-				t.Fatalf("GenerateFor() error = %v", err)
+				return
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("GenerateFor() returned diff (-want +got):\n%s", diff)

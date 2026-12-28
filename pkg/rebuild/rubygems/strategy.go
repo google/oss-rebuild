@@ -9,6 +9,7 @@ import (
 	"github.com/google/oss-rebuild/internal/textwrap"
 	"github.com/google/oss-rebuild/pkg/rebuild/flow"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
+	"github.com/pkg/errors"
 )
 
 // GemBuild aggregates the options controlling a gem build.
@@ -79,6 +80,9 @@ func (b *GemBuild) ToWorkflow() *rebuild.WorkflowStrategy {
 
 // GenerateFor generates the instructions for a GemBuild.
 func (b *GemBuild) GenerateFor(t rebuild.Target, be rebuild.BuildEnv) (rebuild.Instructions, error) {
+	if b.RubygemsVersion != "" && !rubygemsVersionRE.MatchString(b.RubygemsVersion) {
+		return rebuild.Instructions{}, errors.Errorf("invalid RubyGems version %q", b.RubygemsVersion)
+	}
 	return b.ToWorkflow().GenerateFor(t, be)
 }
 
@@ -107,7 +111,7 @@ var toolkit = []*flow.Tool{
 	{
 		Name: "rubygems/update-rubygems",
 		Steps: []flow.Step{{
-			Runs: `gem update --system {{.With.rubygemsVersion}}`,
+			Runs: `gem update --system {{quote .With.rubygemsVersion}}`,
 		}},
 	},
 	{
