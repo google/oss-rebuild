@@ -83,17 +83,16 @@ $ oss-rebuild list pypi absl-py
 
 ### Usage Requirements
 
-`oss-rebuild` uses a public [Cloud KMS](https://cloud.google.com/kms/docs) key to validate attestation signatures.
-Anonymous authentication is not supported so an [ADC credential](https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment) must be present.
+By default, `oss-rebuild` validates attestation signatures with a built-in public key. No Google Cloud credentials are needed.
 
-This can be accomplished with:
+To fetch the key from [Cloud KMS](https://cloud.google.com/kms/docs) instead, use `--verify-online`. This requires an [ADC credential](https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment), which can be set up with:
 
 ```bash
 $ gcloud init
 $ gcloud auth application-default login
 ```
 
-To disable signature verification and skip the requirement for KMS access use: `--verify=false`.
+To disable signature verification, use `--verify=false`.
 
 ## Contributing
 
