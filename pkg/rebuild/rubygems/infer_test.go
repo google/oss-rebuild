@@ -4,6 +4,8 @@
 package rubygems
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"net/http"
@@ -14,18 +16,27 @@ import (
 	"github.com/google/oss-rebuild/internal/gitx"
 	"github.com/google/oss-rebuild/internal/gitx/gitxtest"
 	"github.com/google/oss-rebuild/internal/httpx/httpxtest"
+	"github.com/google/oss-rebuild/pkg/archive"
+	"github.com/google/oss-rebuild/pkg/archive/archivetest"
 	"github.com/google/oss-rebuild/pkg/rebuild/rebuild"
 	reg "github.com/google/oss-rebuild/pkg/registry/rubygems"
 	"github.com/pkg/errors"
 )
 
 func TestInferStrategy(t *testing.T) {
+	const gemRepo = `commits:
+  - id: initial
+    tag: v1.0.0
+    files:
+      test-gem.gemspec: ""
+`
 	for _, tc := range []struct {
 		name           string
 		pkg            string
 		version        string
 		repoYAML       string
 		versionDetail  string // JSON for /api/v2/rubygems/{name}/versions/{version}.json
+		gemBody        string
 		hintFn         func(commitHash string) rebuild.Strategy
 		wantCommitID   string
 		wantStrategyFn func(commitHash string) rebuild.Strategy
@@ -182,6 +193,47 @@ func TestInferStrategy(t *testing.T) {
 			wantErr:       true,
 			wantNoRef:     "initial",
 		},
+		{
+			name:          "ValidRubygemsVersion",
+			pkg:           "test-gem",
+			version:       "1.0.0",
+			repoYAML:      gemRepo,
+			versionDetail: `{"name":"test-gem","version":"1.0.0","platform":"ruby","sha":"abc","version_created_at":"2026-12-24T00:00:00Z"}`,
+			gemBody: must(archivetest.TarFile([]archive.TarEntry{{
+				Header: &tar.Header{Name: "metadata.gz"},
+				Body:   must(archivetest.GzFile([]byte("rubygems_version: 3.7.2\n"), gzip.Header{})).Bytes(),
+			}})).String(),
+			wantCommitID: "initial",
+			wantStrategyFn: func(commitHash string) rebuild.Strategy {
+				return &GemBuild{
+					Location:        rebuild.Location{Repo: "https://github.com/test-org/test-gem", Ref: commitHash},
+					RubyVersion:     "3.4.11",
+					RubygemsVersion: "3.7.2",
+					Gemspec:         "test-gem.gemspec",
+					RegistryTime:    must(parseTime("2026-12-24T00:00:00Z")),
+				}
+			},
+		},
+		{
+			name:          "InvalidRubygemsVersionFallsBack",
+			pkg:           "test-gem",
+			version:       "1.0.0",
+			repoYAML:      gemRepo,
+			versionDetail: `{"name":"test-gem","version":"1.0.0","platform":"ruby","sha":"abc","version_created_at":"2026-12-24T00:00:00Z"}`,
+			gemBody: must(archivetest.TarFile([]archive.TarEntry{{
+				Header: &tar.Header{Name: "metadata.gz"},
+				Body:   must(archivetest.GzFile([]byte("rubygems_version: \"4.1.0; echo untrusted\"\n"), gzip.Header{})).Bytes(),
+			}})).String(),
+			wantCommitID: "initial",
+			wantStrategyFn: func(commitHash string) rebuild.Strategy {
+				return &GemBuild{
+					Location:     rebuild.Location{Repo: "https://github.com/test-org/test-gem", Ref: commitHash},
+					RubyVersion:  "3.3.11",
+					Gemspec:      "test-gem.gemspec",
+					RegistryTime: must(parseTime("2026-12-24T00:00:00Z")),
+				}
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -209,7 +261,7 @@ func TestInferStrategy(t *testing.T) {
 						URL: fmt.Sprintf("https://rubygems.org/gems/%s-%s.gem", tc.pkg, tc.version),
 						Response: &http.Response{
 							StatusCode: 200,
-							Body:       httpxtest.Body(""), // Empty body; parseUpstreamGemSpec will fail gracefully
+							Body:       httpxtest.Body(tc.gemBody), // Empty body fails gracefully in parseUpstreamGemSpec
 						},
 					},
 				},

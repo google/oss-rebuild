@@ -4,11 +4,15 @@
 package rubygems
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/pkg/errors"
 )
+
+// rubygemsVersionRE constrains the unvalidated rubygems_version from gem metadata.
+var rubygemsVersionRE = regexp.MustCompile(`^[0-9]+\.[0-9]+(?:\.[0-9a-zA-Z]+)*$`)
 
 // rubyRelease maps a Ruby version to the RubyGems version it bundles.
 // Data sourced from Ruby source tags (lib/rubygems.rb VERSION constant).
@@ -149,6 +153,9 @@ var rubygemsMajorMinorToRubyMajorMinor = map[string]string{
 // match. When false, the caller should explicitly install the target RubyGems
 // version (via gem update --system) since the bundled version won't match.
 func rubyVersionForRubygems(rubygemsVersion string) (rubyVersion string, exact bool, err error) {
+	if !rubygemsVersionRE.MatchString(rubygemsVersion) {
+		return "", false, errors.Errorf("invalid RubyGems version %q", rubygemsVersion)
+	}
 	// Strip dev/pre suffixes for lookup purposes.
 	cleaned := cleanRubygemsVersion(rubygemsVersion)
 

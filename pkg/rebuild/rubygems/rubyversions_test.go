@@ -81,6 +81,16 @@ func TestRubyVersionForRubygems(t *testing.T) {
 			want:            result{Ruby: "4.0.7", Exact: false},
 		},
 		{
+			name:            "NewerSeriesStable",
+			rubygemsVersion: "4.1.0",
+			want:            result{Ruby: "4.0.7", Exact: false},
+		},
+		{
+			name:            "NewerSeriesRC",
+			rubygemsVersion: "4.1.0.rc1",
+			want:            result{Ruby: "4.0.7", Exact: false},
+		},
+		{
 			name:            "PreVersionStripped",
 			rubygemsVersion: "3.5.0.pre1",
 			want:            result{Ruby: "3.3.11", Exact: false},
@@ -88,6 +98,26 @@ func TestRubyVersionForRubygems(t *testing.T) {
 		{
 			name:            "UnknownOlderSeriesReturnsError",
 			rubygemsVersion: "2.6.14",
+			wantErr:         true,
+		},
+		{
+			name:            "InvalidTrailingText",
+			rubygemsVersion: "4.1.0 extra",
+			wantErr:         true,
+		},
+		{
+			name:            "InvalidNewline",
+			rubygemsVersion: "4.1.0\nextra",
+			wantErr:         true,
+		},
+		{
+			name:            "InvalidSignedMajor",
+			rubygemsVersion: "+5.0.0",
+			wantErr:         true,
+		},
+		{
+			name:            "InvalidDevSuffix",
+			rubygemsVersion: "3.6.2.dev extra",
 			wantErr:         true,
 		},
 	}
